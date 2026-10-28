@@ -1,0 +1,249 @@
+"""LowCmd field parity, verbatim target pass-through, and the writer loop."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from deployment.robot.gains import ControllerGains
+from deployment.robot.lowcmd import (
+    CommandMailbox, LowCommandWriter, build_low_command,
+)
+from deployment.robot.lowstate import JOINT_COUNT, MOTOR_SLOT_COUNT, message_crc
+from deployment.robot.safety import damping_gains
+from deployment.tests.fake_messages import make_low_cmd
+
+PROFILE = "deployment/config/g1_gains.json"
+MJCF = "data/g1_description/g1_29dof.xml"
+
+
+@pytest.fixture(scope="module")
+def gains() -> ControllerGains:
+    return ControllerGains.load(MJCF, PROFILE)
+
+
+def test_command_fields_match_the_native_writer(gains):
+    position = np.linspace(-0.4, 0.4, JOINT_COUNT)
+    message = build_low_command(position=position, mode_machine=5,
+                                kp=gains.kp, kd=gains.kd, factory=make_low_cmd)
+    assert message.mode_pr == 0
+    assert message.mode_machine == 5
+    for index in range(JOINT_COUNT):
+        motor = message.motor_cmd[index]
+        assert motor.mode == 1
+        assert motor.q == pytest.approx(float(position[index]))
+        assert motor.dq == 0.0
+        assert motor.tau == 0.0
+        assert motor.kp == pytest.approx(float(gains.kp[index]))
+        assert motor.kd == pytest.approx(float(gains.kd[index]))
+    # Slots 29..34 must stay untouched so no hand motor is ever commanded.
+    for index in range(JOINT_COUNT, MOTOR_SLOT_COUNT):
+        motor = message.motor_cmd[index]
+        assert motor.mode == 0
+        assert motor.q == 0.0 and motor.kp == 0.0 and motor.kd == 0.0
+    assert message.crc == message_crc(message)
+
+
+@pytest.mark.parametrize("positions", [
+    np.full(JOINT_COUNT, 100.0),                      # far outside every joint limit
+    np.full(JOINT_COUNT, -100.0),
+    np.linspace(-3.0, 3.0, JOINT_COUNT),              # a single-step jump everywhere
+])
+def test_target_is_published_verbatim_with_no_clamping(gains, positions):
+    message = build_low_command(position=positions, mode_machine=5,
+                                kp=gains.kp, kd=gains.kd, factory=make_low_cmd)
+    for index in range(JOINT_COUNT):
+        assert message.motor_cmd[index].q == pytest.approx(positions[index])
+
+
+def test_gains_come_from_the_mjcf_when_the_profile_does_not_override(gains):
+    from deployment.common.contract import robot_parameters
+
+    parameters = robot_parameters(MJCF)
+    np.testing.assert_allclose(gains.kp, parameters["kp"])
+    np.testing.assert_allclose(gains.kd, parameters["kd"])
+    np.testing.assert_allclose(gains.torque_limit, parameters["effort_limit"])
+    np.testing.assert_allclose(gains.action_scale, parameters["action_scale"])
+    assert gains.imu_frame == "torso_as_pelvis"
+    assert gains.provenance["gain_overrides"] == []
+
+
+def test_profile_must_declare_torso_as_pelvis(tmp_path):
+    profile = tmp_path / "bad.json"
+    profile.write_text('{"schema_version": 1, "imu_frame": "pelvis"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="torso_as_pelvis"):
+        ControllerGains.load(MJCF, profile)
+
+
+def test_profile_rejects_a_mismatched_policy_pin(tmp_path):
+    profile = tmp_path / "pinned.json"
+    profile.write_text('{"schema_version": 1, "policy_sha256": "' + "0" * 64 + '"}',
+                       encoding="utf-8")
+    policy = tmp_path / "policy.onnx"
+    policy.write_bytes(b"not the pinned file")
+    with pytest.raises(ValueError, match="policy_sha256 mismatch"):
+        ControllerGains.load(MJCF, profile, policy_path=policy)
+    with pytest.raises(ValueError, match="requires --policy"):
+        ControllerGains.load(MJCF, profile)
+
+
+def test_profile_scalar_override_broadcasts_to_every_joint(tmp_path):
+    profile = tmp_path / "scalar.json"
+    profile.write_text('{"schema_version": 1, "damping_kd": 3.5}', encoding="utf-8")
+    loaded = ControllerGains.load(MJCF, profile)
+    np.testing.assert_allclose(loaded.damping_kd, 3.5)
+    assert loaded.provenance["gain_overrides"] == ["damping_kd"]
+
+
+def test_damping_gains_saturate_against_speed_and_torque_limit(gains):
+    velocity = np.full(JOINT_COUNT, 0.0)
+    kp, kd = damping_gains(velocity, gains)
+    np.testing.assert_allclose(kp, 0.0)
+    np.testing.assert_allclose(kd, gains.damping_kd)
+
+    fast = np.full(JOINT_COUNT, 1e6)
+    _, kd_fast = damping_gains(fast, gains)
+    np.testing.assert_allclose(kd_fast, gains.torque_limit / 1e6, atol=1e-12)
+    assert np.all(kd_fast <= gains.damping_kd)
+
+
+class FakeClock:
+    """Deterministic time source; ``sleep`` can stop the writer on cue."""
+
+    def __init__(self, on_sleep=None):
+        self.elapsed = 0.0
+        self.sleeps = 0
+        self.on_sleep = on_sleep
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.sleeps += 1
+        self.elapsed += max(0.0, seconds)
+        if self.on_sleep is not None:
+            self.on_sleep(self)
+
+
+def run_writer(gains, *, periods: int, command=None):
+    published = []
+    clock = FakeClock()
+    writer = LowCommandWriter(
+        lambda message: published.append(message) or True, gains,
+        snapshot_supplier=lambda: None, factory=make_low_cmd,
+        clock=clock.monotonic, sleep=clock.sleep,
+    )
+    if command is not None:
+        writer.mailbox.store(command, now=0.0)
+    clock.on_sleep = lambda state: writer._stop.set() if state.sleeps >= periods else None
+    writer._thread = None
+    writer._run()
+    return writer, published
+
+
+def test_writer_publishes_the_mailbox_target_every_period(gains):
+    writer, published = run_writer(gains, periods=5, command=np.zeros(JOINT_COUNT))
+    assert writer.sends == 5
+    assert len(published) == 5
+    assert all(message.motor_cmd[0].q == 0.0 for message in published)
+
+
+def test_writer_publishes_nothing_before_a_target_exists(gains):
+    writer, published = run_writer(gains, periods=3)
+    assert writer.sends == 0
+    assert published == []
+    assert writer.damping_skipped is False
+
+
+def test_writer_keeps_publishing_when_the_state_stops_arriving(gains):
+    """A missing state does not stop publication; only operator stop adds damping."""
+    writer, published = run_writer(gains, periods=4, command=np.full(JOINT_COUNT, 0.25))
+    assert writer.sends == 4
+    assert all(message.mode_machine == 0 for message in published)  # no state available
+    np.testing.assert_allclose([m.motor_cmd[7].q for m in published], 0.25)
+
+
+def test_writer_resynchronises_instead_of_replaying_missed_periods(gains):
+    state = {"jumped": False}
+    published = []
+
+    def sleep(seconds):
+        state["elapsed"] += max(0.0, seconds)
+        if not state["jumped"]:
+            # Simulate one long stall of 5 s; the loop must not emit a burst.
+            state["jumped"] = True
+            state["elapsed"] += 5.0
+            return
+        if len(published) >= 3:
+            writer._stop.set()
+
+    state["elapsed"] = 0.0
+    clock = SimpleNamespace(monotonic=lambda: state["elapsed"])
+    writer = LowCommandWriter(
+        lambda message: published.append(message) or True, gains,
+        snapshot_supplier=lambda: None, factory=make_low_cmd,
+        period=0.002, max_lateness=0.02, clock=clock.monotonic, sleep=sleep,
+    )
+    writer.mailbox.store(np.zeros(JOINT_COUNT), now=0.0)
+    writer._run()
+    assert writer.periods_late >= 1
+    assert writer.sends == len(published)
+    assert writer.sends < 20  # a burst would have produced hundreds
+
+
+def test_operator_stop_sends_bounded_damping_and_then_goes_quiet(gains):
+    published = []
+    clock = FakeClock()
+    snapshot = SimpleNamespace(
+        joint_velocity=np.full(JOINT_COUNT, 0.5),
+        joint_position=np.zeros(JOINT_COUNT),
+        mode_machine=5,
+        age_seconds=lambda now=None: 0.0,
+    )
+    writer = LowCommandWriter(
+        lambda message: published.append(message) or True, gains,
+        snapshot_supplier=lambda: snapshot, factory=make_low_cmd,
+        clock=clock.monotonic, sleep=clock.sleep,
+    )
+    writer.mailbox.store(np.zeros(JOINT_COUNT), now=0.0)
+    clock.on_sleep = lambda state: writer._stop.set() if state.sleeps >= 2 else None
+    writer._run()
+    damping = [message for message in published if message.motor_cmd[0].kp == 0.0]
+    assert damping, "operator stop must emit damping"
+    assert writer.damping_sends == len(damping)
+    assert all(message.motor_cmd[0].kd > 0 for message in damping)
+    assert all(message.motor_cmd[0].q == 0.0 for message in damping)
+    assert writer.damping_skipped is False
+    # Damping is bounded by shutdown_seconds, not open-ended.
+    assert clock.elapsed < gains.shutdown_seconds + 0.5
+
+
+def test_damping_is_skipped_without_fresh_feedback(gains):
+    published = []
+    clock = FakeClock()
+    stale = SimpleNamespace(
+        joint_velocity=np.zeros(JOINT_COUNT), joint_position=np.zeros(JOINT_COUNT),
+        mode_machine=5, age_seconds=lambda now=None: 10.0,
+    )
+    writer = LowCommandWriter(
+        lambda message: published.append(message) or True, gains,
+        snapshot_supplier=lambda: stale, factory=make_low_cmd,
+        clock=clock.monotonic, sleep=clock.sleep,
+    )
+    writer.mailbox.store(np.zeros(JOINT_COUNT), now=0.0)
+    clock.on_sleep = lambda state: writer._stop.set()
+    writer._run()
+    assert writer.damping_sends == 0
+    assert writer.damping_skipped is True
+
+
+def test_mailbox_hands_off_copies_not_references():
+    mailbox = CommandMailbox()
+    source = np.zeros(JOINT_COUNT)
+    mailbox.store(source, now=1.0)
+    source[:] = 5.0
+    command = mailbox.load()
+    assert command is not None
+    np.testing.assert_allclose(command.position, 0.0)
+    assert command.age_seconds(now=1.5) == pytest.approx(0.5)
+    assert mailbox.stores == 1

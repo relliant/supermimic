@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "description": [
+    "Gains and diagnostic thresholds for deployment.teleop_g1.",
+    "Per-joint values may be overridden here as either one scalar or 29 numbers:",
+    "kp, kd, damping_kd, torque_limit, velocity_limit, position_lower, position_upper.",
+    "When absent they come from deployment.common.contract.robot_parameters, which is",
+    "the same source the exported policy used, so training actuator constants win.",
+    "There are deliberately no command-shaping parameters: position limits and rates",
+    "appear only in diagnostics, and the policy target is published unchanged.",
+    "policy_sha256 optionally pins the exact ONNX file and is verified at startup."
+  ],
+  "imu_frame": "torso_as_pelvis",
+  "sensor_to_pelvis_wxyz": [1.0, 0.0, 0.0, 0.0],
+  "maximum_temperature": 70.0,
+  "maximum_tilt_error": 0.6,
+  "state_timeout_ms": 100.0,
+  "inference_timeout_ms": 20.0,
+  "preparation_seconds": 3.0,
+  "reentry_seconds": 2.0,
+  "shutdown_seconds": 0.2,
+  "maximum_start_position_error": 0.35
+}

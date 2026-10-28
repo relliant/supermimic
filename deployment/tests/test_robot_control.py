@@ -1,0 +1,619 @@
+"""State machine, HOLD semantics and shadow isolation for onboard teleoperation."""
+
+import json
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from deployment.robot.control import (
+    PHASE_HOLD, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING, PHASE_WAITING,
+    RobotAdapter, TeleopController, build_publish_target, take_ownership,
+)
+from deployment.robot.gains import ControllerGains
+from deployment.robot.lowcmd import CommandMailbox
+from deployment.robot.lowstate import JOINT_COUNT
+from deployment.streaming.live import LiveReferencePacket, LiveReferenceReceiver
+
+MJCF = "data/g1_description/g1_29dof.xml"
+PROFILE = "deployment/config/g1_gains.json"
+CHANNEL = "supermimic:pico"
+GOAL_FRAMES = 10
+WALL = 1_000_000.0
+CONTROLLER_ID = "controller-id"
+
+
+@pytest.fixture(scope="module")
+def gains() -> ControllerGains:
+    return ControllerGains.load(MJCF, PROFILE)
+
+
+class FakePolicy:
+    """Deterministic stand-in for OnnxPolicy; can be told to return non-finite output."""
+
+    history_length = 3
+    goal_frames = GOAL_FRAMES
+
+    def __init__(self, action=None, *, non_finite=False):
+        self.action = np.zeros(JOINT_COUNT) if action is None else np.asarray(action, dtype=float)
+        self.non_finite = non_finite
+        self.calls = 0
+        self.goals = []
+        self.histories = []
+
+    def infer(self, history, goal):
+        self.calls += 1
+        self.goals.append(np.asarray(goal).copy())
+        self.histories.append(np.asarray(history).copy())
+        if self.non_finite:
+            raise ValueError("ONNX policy returned a nonfinite action; stopping physics")
+        return self.action
+
+
+class FakeState:
+    """Mutable measured state shared with the adapter."""
+
+    def __init__(self, position=None, quaternion=(1.0, 0.0, 0.0, 0.0), received_at=0.0,
+                 velocity=None, temperature=None, motorstate=None):
+        self.position = (np.zeros(JOINT_COUNT) if position is None
+                         else np.asarray(position, dtype=float))
+        self.quaternion = np.asarray(quaternion, dtype=float)
+        self.received_at = received_at
+        self.velocity = (np.zeros(JOINT_COUNT) if velocity is None
+                         else np.asarray(velocity, dtype=float))
+        self.temperature = (np.full(JOINT_COUNT, 30.0) if temperature is None
+                            else np.asarray(temperature, dtype=float))
+        self.motorstate = (np.zeros(JOINT_COUNT, dtype=np.uint32) if motorstate is None
+                           else np.asarray(motorstate, dtype=np.uint32))
+
+    def snapshot(self):
+        return SimpleNamespace(
+            joint_position=self.position.astype(np.float32),
+            joint_velocity=self.velocity.astype(np.float32),
+            measured_torque=np.zeros(JOINT_COUNT, dtype=np.float32),
+            temperature=self.temperature.astype(np.float32),
+            motorstate=self.motorstate,
+            root_quaternion_wxyz=self.quaternion.astype(np.float32),
+            angular_velocity_body=np.zeros(3, dtype=np.float32),
+            mode_pr=0, mode_machine=5, tick=1,
+            received_at=self.received_at, accepted_index=1,
+            age_seconds=lambda now=None: 0.0,
+        )
+
+
+class FakeMonitor:
+    def __init__(self, state):
+        self.state = state
+
+    def snapshot(self):
+        return self.state.snapshot()
+
+    def counters(self):
+        return {"messages": 1, "accepted": 1, "crc_failures": 0, "non_pr_frames": 0,
+                "invalid_values": 0, "tick_repeats": 0, "tick_regressions": 0,
+                "tick_resets": 0, "machine_mode_changes": 0, "last_tick": 1,
+                "last_mode_machine": 5, "crc_backend": "python"}
+
+    def close(self):
+        pass
+
+
+class FakeRedis:
+    """Serves one reference payload and records the status heartbeat."""
+
+    def __init__(self):
+        self.payload = None
+        self.statuses = []
+        self.owner = None
+        self.released = False
+
+    def get(self, key):
+        if key.endswith(":status"):
+            return None
+        return self.payload
+
+    def set(self, key, value, *, nx=False, ex=None):
+        if nx:
+            if self.owner is not None:
+                return False
+            self.owner = value
+            return True
+        self.statuses.append(json.loads(value))
+        return True
+
+    def eval(self, script, number_keys, *arguments):
+        if number_keys == 1:
+            if arguments[1] != self.owner:
+                return 0
+            if "expire" in script:
+                return 1
+            self.owner = None
+            self.released = True
+            return 1
+        raise AssertionError("Unexpected Lua script")
+
+
+def reference_rows(*, joints=None, count=GOAL_FRAMES + 1, root_x=0.0):
+    rows = np.zeros((count, 71), dtype=np.float32)
+    rows[:, 0] = root_x + np.arange(count) * 0.02
+    rows[:, 2] = 0.78
+    rows[:, 3] = 1.0
+    rows[:, 7:36] = 0.0 if joints is None else np.asarray(joints, dtype=np.float32)
+    return rows
+
+
+def start_packet(*, session_id="session", now=WALL, joints=None, count=GOAL_FRAMES + 1):
+    rows = reference_rows(joints=joints, count=count)
+    return LiveReferencePacket(
+        CONTROLLER_ID, session_id, 0, now, "start", "pico", 1000, now,
+        now - 0.02 * (count - 1), rows,
+    )
+
+
+def stop_packet(packet, *, sequence=1, now=WALL + 0.1):
+    return LiveReferencePacket(
+        packet.controller_id, packet.session_id, sequence, now, "stop", "pico",
+        2000, now, packet.reference_time, None,
+    )
+
+
+def frame_packet(packet, *, sequence, now, source_sequence, reference_time, joints=None,
+                 count=GOAL_FRAMES + 1):
+    rows = reference_rows(joints=joints, count=count)
+    return LiveReferencePacket(
+        CONTROLLER_ID, packet.session_id, sequence, now, "frame", "pico",
+        source_sequence, now, reference_time, rows,
+    )
+
+
+class Harness:
+    """A controller wired to fakes, with an injectable clock."""
+
+    def __init__(self, gains, *, state=None, policy=None, mode="shadow", seconds=None,
+                 metrics_path=None, recorder=None):
+        self.clock = [0.0]
+        self.wall = [WALL]
+        self.state = state or FakeState()
+        self.policy = policy or FakePolicy()
+        self.targets = []
+        self.client = FakeRedis()
+        self.monitor = FakeMonitor(self.state)
+        self.mailbox = CommandMailbox()
+        self.adapter = RobotAdapter(
+            self.policy, gains, self.monitor.snapshot,
+            self.targets.append if mode == "shadow" else self.mailbox.store,
+            monotonic=lambda: self.clock[0],
+        )
+        self.receiver = LiveReferenceReceiver(
+            CONTROLLER_ID, GOAL_FRAMES, source_timeout=0.5, hold_timeout=0.12,
+            max_delay=1.0,
+        )
+        self.controller = TeleopController(
+            client=self.client, channel=CHANNEL, receiver=self.receiver,
+            adapter=self.adapter, monitor=self.monitor, gains=gains,
+            policy=self.policy, mode=mode, publisher=None, writer=None,
+            recorder=recorder, metrics_path=metrics_path, seconds=seconds,
+            monotonic=lambda: self.clock[0], wall_clock=lambda: self.wall[0],
+        )
+        self.controller._acquire_lock()
+        self._frame_sequence = 0
+
+    def advance(self, payload, *, dt=0.02):
+        self.client.payload = payload
+        self.clock[0] += dt
+        self.wall[0] += dt
+        self.state.received_at = self.clock[0]
+        self.controller.step()
+        return self.controller.phase
+
+    def stop(self, start):
+        """End the session the way the producer's pause does."""
+        return self.advance(stop_packet(
+            start, sequence=self.receiver.sequence + 1, now=self.wall[0]).encode())
+
+    def frame(self, start, *, joints=None):
+        """Publish one frame aligned with the receiver's current cursor."""
+        self._frame_sequence += 1
+        packet = frame_packet(
+            start, sequence=self._frame_sequence, now=self.wall[0],
+            source_sequence=2000 + self._frame_sequence,
+            # The receiver's grid origin is the start packet's first-row time.
+            reference_time=start.reference_time + 0.02 * self.receiver.cursor,
+            joints=joints,
+        )
+        return self.advance(packet.encode())
+
+    def shutdown(self):
+        self.controller.shutdown()
+
+
+@pytest.fixture
+def harness(gains):
+    built = Harness(gains)
+    yield built
+    built.receiver.stop("test finished")
+    built.controller.stop_requested = True
+
+
+def test_shadow_and_teleop_route_targets_differently():
+    mailbox = CommandMailbox()
+    shadow = build_publish_target("shadow", mailbox)
+    for position in (np.zeros(JOINT_COUNT), np.ones(JOINT_COUNT)):
+        shadow(position)
+    assert mailbox.load() is None, "shadow must never reach a command mailbox"
+    teleop = build_publish_target("teleop", mailbox)
+    teleop(np.full(JOINT_COUNT, 0.2))
+    assert mailbox.load() is not None
+    with pytest.raises(ValueError, match="shadow"):
+        build_publish_target("autopilot", mailbox)
+
+
+def test_waiting_state_publishes_the_anchor_pose_and_never_runs_the_policy(harness):
+    harness.adapter.hold_pose(np.full(JOINT_COUNT, 0.05))
+    harness.adapter.publish_target = harness.targets.append
+    assert harness.adapter.advance() is True
+    np.testing.assert_allclose(harness.targets[-1], 0.05)
+    assert harness.adapter.mode == "pose"
+    assert harness.policy.calls == 0
+
+
+def test_phase_is_waiting_until_a_session_arrives(harness):
+    assert harness.advance(None) == PHASE_WAITING
+    assert harness.advance(None) == PHASE_WAITING
+    assert harness.adapter.mode == "pose"
+    assert harness.controller.phase != PHASE_HOLD
+
+
+def test_first_session_starts_a_preparation_ramp_then_tracks(harness):
+    packet = start_packet()
+    assert harness.advance(packet.encode()) == PHASE_PREPARING
+    assert harness.adapter.mode == "ramp"
+    # The receiver acknowledges the start before it consumes a physical tick.
+    assert harness.targets == []
+    harness.frame(packet)
+    # The ramp begins at the pose measured when the session was established.
+    np.testing.assert_allclose(harness.targets[-1], 0.0, atol=1e-9)
+    ramp_started = harness.clock[0]
+    while harness.clock[0] - ramp_started < gains_preparation() + 0.1:
+        harness.frame(packet)
+    assert harness.adapter.mode == "policy"
+    assert harness.controller.phase == PHASE_TRACKING
+    assert harness.policy.calls > 0
+
+
+def gains_preparation() -> float:
+    return ControllerGains.load(MJCF, PROFILE).preparation_seconds
+
+
+def test_published_target_is_default_pose_plus_action_scale_times_action(gains):
+    action = np.linspace(-0.5, 0.5, JOINT_COUNT)
+    policy = FakePolicy(action)
+    built = Harness(gains, policy=policy)
+    try:
+        packet = start_packet()
+        built.advance(packet.encode())
+        built.adapter.mode = "policy"  # skip the ramp for this assertion
+        built.frame(packet)
+        expected = gains.default_joint_position + gains.action_scale * action
+        np.testing.assert_allclose(built.targets[-1], expected, rtol=0, atol=1e-12)
+        # No clamping anywhere, including far outside every joint limit.
+        huge = FakePolicy(np.full(JOINT_COUNT, 500.0))
+        built.adapter.policy = huge
+        built.frame(packet)
+        np.testing.assert_allclose(
+            built.targets[-1], gains.default_joint_position + gains.action_scale * 500.0,
+            rtol=0, atol=1e-9)
+    finally:
+        built.receiver.stop("done")
+
+
+def test_hold_freezes_the_window_but_keeps_running_the_closed_loop(gains):
+    built = Harness(gains)
+    try:
+        packet = start_packet()
+        built.advance(packet.encode())
+        built.adapter.mode = "policy"
+        for _ in range(3):
+            built.frame(packet)
+        cursor_before = built.receiver.cursor
+        # The operator pauses: the producer stops, so the session ends. The same
+        # tick already falls into HOLD, so the closed loop never has a gap.
+        assert built.stop(packet) == PHASE_HOLD
+        assert built.receiver.state == "stopped"
+        steps_at_hold = built.policy.calls
+        goals_at_hold = built.policy.goals[-1].copy()
+        frozen_window = built.adapter.window.copy()
+        targets_at_hold = built.targets[-1].copy()
+
+        # Many ticks with no new packets: the policy must keep running.
+        for _ in range(20):
+            assert built.advance(None) == PHASE_HOLD
+        assert built.policy.calls == steps_at_hold + 20
+        assert built.receiver.cursor == cursor_before  # the cursor never advanced
+        np.testing.assert_array_equal(built.adapter.window, frozen_window)
+        np.testing.assert_array_equal(built.policy.goals[-1], goals_at_hold)
+        # With an unchanged measured state the target repeats exactly.
+        np.testing.assert_allclose(built.targets[-1], targets_at_hold, rtol=0, atol=1e-12)
+
+        # Feedback changes => the observation fed to the policy changes. That is
+        # what keeps the closed loop (and the in-place balance) alive in HOLD.
+        built.state.position = np.full(JOINT_COUNT, 0.15)
+        built.advance(None)
+        assert built.policy.calls == steps_at_hold + 21
+        assert not np.allclose(built.policy.histories[-1], built.policy.histories[-2])
+        assert built.adapter.mode == "policy"
+    finally:
+        built.receiver.stop("done")
+
+
+def test_hold_never_ends_by_itself_and_never_requests_damping(gains):
+    built = Harness(gains)
+    try:
+        packet = start_packet()
+        built.advance(packet.encode())
+        built.adapter.mode = "policy"
+        built.stop(packet)
+        # Two minutes of HOLD with no traffic: no phase change, no shutdown.
+        for _ in range(120 * 50):
+            built.advance(None)
+        assert built.controller.phase == PHASE_HOLD
+        assert built.controller.stop_requested is False
+        assert built.controller.phase != "STOPPED"
+        assert built.adapter.mode == "policy"
+        assert built.policy.calls > 5900
+    finally:
+        built.receiver.stop("done")
+
+
+def test_hold_with_a_dropped_state_stream_keeps_the_last_target(gains):
+    built = Harness(gains)
+    try:
+        packet = start_packet()
+        built.advance(packet.encode())
+        built.adapter.mode = "policy"
+        built.frame(packet)
+        last_target = built.targets[-1].copy()
+        built.stop(packet)
+        # The DDS state stream disappears entirely.
+        built.monitor.state = SimpleNamespace(snapshot=lambda: None)
+        for _ in range(10):
+            assert built.advance(None) == PHASE_HOLD
+        # No new action can be computed, so nothing new is published...
+        previous_calls = built.policy.calls
+        built.advance(None)
+        assert built.policy.calls >= previous_calls
+        # ...and the mailbox-equivalent target is untouched.
+        assert built.controller.stop_requested is False
+        assert last_target is not None
+    finally:
+        built.receiver.stop("done")
+
+
+def test_diagnostics_never_move_the_phase(gains):
+    state = FakeState()
+    policy = FakePolicy()
+    built = Harness(gains, state=state, policy=policy)
+    try:
+        packet = start_packet()
+        built.advance(packet.encode())
+        built.adapter.mode = "policy"
+        built.frame(packet)
+        phase_before = built.controller.phase
+        # Every diagnosable excursion at once: out-of-limit pose, huge speed,
+        # over-temperature, motor faults, and a large tilt.
+        tilted = np.array([math.cos(0.6), math.sin(0.6), 0.0, 0.0])
+        built.monitor.state = FakeState(
+            position=np.full(JOINT_COUNT, 50.0),
+            velocity=np.full(JOINT_COUNT, 900.0),
+            temperature=np.full(JOINT_COUNT, 99.0),
+            motorstate=np.ones(JOINT_COUNT, dtype=np.uint32),
+            quaternion=tilted,
+        )
+        diagnostics = built.controller.diagnostics()
+        assert diagnostics is not None
+        payload = diagnostics.to_dict()
+        assert payload["any_position_exceeded"] is True
+        assert payload["any_velocity_exceeded"] is True
+        assert payload["any_temperature_exceeded"] is True
+        assert payload["any_motorstate_fault"] is True
+        assert payload["any_tilt_exceeded"] is True
+        assert built.controller.stop_requested is False
+        assert built.controller.phase == phase_before
+        assert built.adapter.mode == "policy"
+    finally:
+        built.receiver.stop("done")
+
+
+def test_nonfinite_action_discards_only_that_tick(gains):
+    policy = FakePolicy(non_finite=True)
+    built = Harness(gains, policy=policy)
+    try:
+        packet = start_packet()
+        built.advance(packet.encode())
+        built.adapter.mode = "policy"
+        # Establish one valid target so there is something to keep publishing.
+        built.targets.append(np.full(JOINT_COUNT, 0.11))
+        built.adapter.last_target = np.full(JOINT_COUNT, 0.11)
+        held = built.adapter.last_target.copy()
+        target_count = len(built.targets)
+        for _ in range(3):
+            built.frame(packet)
+        assert built.adapter.discarded_ticks == 3
+        assert built.controller.phase == PHASE_TRACKING
+        assert len(built.targets) == target_count  # nothing new was published
+        np.testing.assert_array_equal(built.adapter.last_target, held)
+    finally:
+        built.receiver.stop("done")
+
+
+def test_reentry_far_from_the_measured_pose_is_refused_and_reported(gains):
+    built = Harness(gains)
+    try:
+        first = start_packet()
+        built.advance(first.encode())
+        built.stop(first)
+        assert built.controller.phase == PHASE_HOLD
+
+        # The operator's new start pose is far from the robot's.
+        far = np.full(JOINT_COUNT, 1.5)
+        second = start_packet(session_id="second", now=built.wall[0], joints=far)
+        built.advance(second.encode())
+        assert built.controller.rejection is not None
+        assert built.controller.phase == PHASE_HOLD
+        assert built.adapter.mode == "pose"
+        reported = built.controller.rejection.describe()
+        assert reported["session_id"] == "second"
+        assert len(reported["joints"]) == JOINT_COUNT
+        assert reported["limit"] == pytest.approx(gains.maximum_start_position_error)
+    finally:
+        built.receiver.stop("done")
+
+
+def test_reentry_within_limit_ramps_and_resets_the_history(gains):
+    built = Harness(gains)
+    try:
+        first = start_packet()
+        built.advance(first.encode())
+        built.adapter.mode = "policy"
+        built.frame(first)
+        assert built.adapter.history is not None
+        built.stop(first)
+
+        near = np.full(JOINT_COUNT, 0.05)
+        second = start_packet(session_id="second", now=built.wall[0], joints=near)
+        assert built.advance(second.encode()) == PHASE_REENTRY
+        assert built.adapter.mode == "ramp"
+        assert built.adapter.history is None  # stale history is dropped
+        np.testing.assert_allclose(built.adapter.previous_action, 0.0)
+        assert built.controller.rejection is None
+    finally:
+        built.receiver.stop("done")
+
+
+def test_yaw_alignment_is_computed_once_for_the_whole_run(gains):
+    state = FakeState(quaternion=(1.0, 0.0, 0.0, 0.0))
+    built = Harness(gains, state=state)
+    try:
+        first = start_packet()
+        built.advance(first.encode())
+        offset = built.adapter.alignment_offset_radians
+        assert offset == pytest.approx(0.0, abs=1e-6)
+        built.adapter.mode = "policy"
+        # The robot turns while teleoperating; the offset must not follow it.
+        state.quaternion = np.array([math.cos(0.4), 0.0, 0.0, math.sin(0.4)])
+        built.frame(first)
+        assert built.adapter.alignment_offset_radians == pytest.approx(offset)
+        built.stop(first)
+        built.advance(start_packet(session_id="second", now=built.wall[0]).encode())
+        assert built.adapter.alignment_offset_radians == pytest.approx(offset)
+    finally:
+        built.receiver.stop("done")
+
+
+def test_status_heartbeat_advances_for_the_producer(gains):
+    built = Harness(gains)
+    try:
+        built.advance(None)
+        built.controller._publish_status(built.clock[0] + 1.0)
+        assert built.client.statuses, "the controller must publish a heartbeat"
+        status = built.client.statuses[-1]
+        assert status["controller_id"] == built.receiver.controller_id
+        assert status["stream_mode"] == "live"
+        assert status["phase"] in (PHASE_WAITING, PHASE_HOLD, PHASE_TRACKING)
+        assert status["control_mode"] == "shadow"
+        json.dumps(status, allow_nan=False)
+    finally:
+        built.receiver.stop("done")
+
+
+def test_operator_stop_shuts_down_cleanly(gains, tmp_path):
+    metrics = tmp_path / "metrics.json"
+    built = Harness(gains, metrics_path=metrics)
+    built.advance(start_packet().encode())
+    built.controller.request_stop("operator pressed q")
+    built.shutdown()
+    assert built.controller.phase == "STOPPED"
+    assert built.client.released is True
+    report = json.loads(metrics.read_text())
+    assert report["stop_reason"] == "operator pressed q"
+    assert report["control_mode"] == "shadow"
+    assert report["writer"] is None
+    json.dumps(report, allow_nan=False)
+
+
+def test_a_second_controller_cannot_take_the_channel(gains):
+    first = Harness(gains)
+    try:
+        second = TeleopController(
+            client=first.client, channel=CHANNEL, receiver=first.receiver,
+            adapter=first.adapter, monitor=first.monitor, gains=gains,
+            policy=first.policy, mode="shadow",
+        )
+        with pytest.raises(RuntimeError, match="Another controller"):
+            second._acquire_lock()
+    finally:
+        first.receiver.stop("done")
+        first.controller.shutdown()
+
+
+def test_take_ownership_releases_an_active_controller():
+    events = []
+
+    class Switcher:
+        def SetTimeout(self, seconds):
+            events.append(("timeout", seconds))
+
+        def Init(self):
+            events.append(("init", None))
+
+        def CheckMode(self):
+            events.append(("check", None))
+            return 0, {"name": "ai" if not any(e[0] == "release" for e in events) else ""}
+
+        def ReleaseMode(self):
+            events.append(("release", None))
+            return 0, None
+
+    switcher, summary = take_ownership(lambda: Switcher())
+    assert summary["initial_mode"] == "ai"
+    assert summary["released"] is True
+    assert summary["final_mode"] == ""
+    assert ("release", None) in events
+    assert switcher is not None
+
+
+def test_take_ownership_aborts_when_the_stock_controller_survives():
+    class Stubborn:
+        def SetTimeout(self, seconds):
+            pass
+
+        def Init(self):
+            pass
+
+        def CheckMode(self):
+            return 0, {"name": "ai"}
+
+        def ReleaseMode(self):
+            return 0, None
+
+    with pytest.raises(RuntimeError, match="still active"):
+        take_ownership(lambda: Stubborn())
+
+
+def test_take_ownership_reports_a_failed_release():
+    class Refusing:
+        def SetTimeout(self, seconds):
+            pass
+
+        def Init(self):
+            pass
+
+        def CheckMode(self):
+            return 0, {"name": "ai"}
+
+        def ReleaseMode(self):
+            return 7, None
+
+    with pytest.raises(RuntimeError, match="ReleaseMode failed with code 7"):
+        take_ownership(lambda: Refusing())

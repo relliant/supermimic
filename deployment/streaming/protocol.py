@@ -163,10 +163,22 @@ def decode(payload: bytes, goal_frames: int, *, now: float, max_age: float) -> R
     return packet
 
 
-def connect_redis(host: str = "127.0.0.1", port: int = 6379, database: int = 0):
-    """Create a short-timeout local client, without connecting or retrying."""
-    if host not in ("localhost", "127.0.0.1", "::1"):
-        raise ValueError("Reference streaming only supports local Redis hosts")
+def connect_redis(host: str = "127.0.0.1", port: int = 6379, database: int = 0, *,
+                  allow_remote: bool = False):
+    """Create a short-timeout client, without connecting or retrying.
+
+    Simulation producers and the onboard controller both default to loopback.
+    ``allow_remote`` is required to reach a Redis instance on another machine, so
+    a remote address can never be reached by accident from an unmodified command
+    line; the onboard relay binds its Redis to the robot's management network.
+    """
+    if host not in ("localhost", "127.0.0.1", "::1") and not allow_remote:
+        raise ValueError(
+            "Reference streaming only supports local Redis hosts; "
+            "pass allow_remote=True (--allow-remote-redis) for an explicit remote host"
+        )
+    if type(allow_remote) is not bool:
+        raise ValueError("allow_remote must be a boolean")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Redis port must be in 1..65535")
     if type(database) is not int or database < 0:

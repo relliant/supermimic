@@ -651,7 +651,7 @@ def test_run_initializes_before_lease_and_closes_sdk_on_startup_failure(monkeypa
     monkeypatch.setattr(contract, "robot_parameters", lambda path: {"compiled": True})
     monkeypatch.setattr(live_reference, "LivePublisher", StartupPublisher)
     monkeypatch.setattr(pico, "load_adapters", load_adapters)
-    monkeypatch.setattr(pico, "connect_redis", lambda *args: SimpleNamespace(
+    monkeypatch.setattr(pico, "connect_redis", lambda *args, **kwargs: SimpleNamespace(
         close=lambda: events.append("client.close")))
     args = SimpleNamespace(redis_host="127.0.0.1", redis_port=6379, redis_db=0,
                            channel="test", timeout=1, wbc_root="external", human_height=1.6,

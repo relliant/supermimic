@@ -122,9 +122,32 @@ def test_windows_keep_endpoint_velocity_only_for_recorded_rows(reference):
     np.testing.assert_array_equal(reference, original)
 
 
-def test_redis_host_rejected_before_import():
+def test_redis_host_rejected_before_import_unless_explicitly_allowed(monkeypatch):
+    import sys
+
     with pytest.raises(ValueError, match="local Redis"):
         reference_stream.connect_redis("remote.example")
+    with pytest.raises(ValueError, match="local Redis"):
+        reference_stream.connect_redis("192.168.103.74", 6379, 0)
+    with pytest.raises(ValueError, match="allow_remote"):
+        reference_stream.connect_redis("127.0.0.1", allow_remote="yes")
+
+    # The onboard relay is reachable only through the explicit opt-in. A stub
+    # module keeps this a pure unit test of the guard and the forwarded host.
+    calls = {}
+
+    class StubRedis:
+        def __init__(self, **kwargs):
+            calls.update(kwargs)
+
+    module = SimpleNamespace(Redis=StubRedis, __path__=[])
+    monkeypatch.setitem(sys.modules, "redis", module)
+    monkeypatch.setitem(sys.modules, "redis.backoff", SimpleNamespace(NoBackoff=lambda: None))
+    monkeypatch.setitem(sys.modules, "redis.retry",
+                        SimpleNamespace(Retry=lambda *args, **kwargs: None))
+    reference_stream.connect_redis("192.168.103.74", 6379, 0, allow_remote=True)
+    assert calls["host"] == "192.168.103.74"
+    assert calls["socket_connect_timeout"] == 0.1
 
 
 class FakeClock:

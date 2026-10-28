@@ -3,7 +3,43 @@
 Run all commands from the **SuperMimic repository root**. Model export and
 reference generation are independent: load ONNX once, then start either a CSV
 sender or the Pico/GMR producer. Neither sim2sim workflow connects to a robot.
-Native G1 hardware support is separate and **not hardware-qualified**.
+Onboard G1 hardware support is separate and **not hardware-qualified**.
+
+## Onboard G1: twin, domain probe, teleoperation
+
+Three entry points run on the robot's onboard computer. They are documented
+end to end in [ORIN_TELEOP.md](docs/ORIN_TELEOP.md); the rest of this page is
+unchanged and still describes the offline/simulation workflows.
+
+| Command | Publishes `rt/lowcmd`? | Purpose |
+| --- | --- | --- |
+| `deployment.twin` | Never | Read-only MuJoCo twin: measured joint/IMU body, Pico reference ghost, offscreen render, MJPEG + JSON over HTTP |
+| `deployment.teleop_g1` | Only with `--mode teleop` | Live reference -> ONNX -> `rt/lowcmd`; `--mode shadow` computes and records without publishing |
+| `deployment.domain_probe` | Never | Read-only DDS domain discovery, one candidate per child process |
+
+```bash
+# 1. Which domain does the stock controller use?
+python -m deployment.domain_probe --interface eth1 --domains 0-32
+
+# 2. Read-only twin, served to the operator PC's browser.
+MUJOCO_GL=egl python -m deployment.twin \
+  --interface eth1 --domain YOUR_VERIFIED_DOMAIN --show-command
+
+# 3. Shadow inference first, then teleoperation.
+python -m deployment.teleop_g1 --mode shadow --interface eth1 \
+  --domain YOUR_VERIFIED_DOMAIN --policy path/to/policy.onnx \
+  --gains deployment/config/g1_gains.json
+python -m deployment.teleop_g1 --mode teleop --interface eth1 \
+  --domain YOUR_VERIFIED_DOMAIN --policy path/to/policy.onnx \
+  --gains deployment/config/g1_gains.json
+```
+
+The twin subscribes to `rt/lowstate` (and read-only `rt/lowcmd` for the orange
+ghost), drives MuJoCo with `mj_forward` only, and exposes no control route. The
+controller publishes `q0 + action_scale * action` unchanged, keeps the policy
+running while paused (HOLD), and treats `deployment/robot/safety.py` purely as a
+diagnostic source. `--mode teleop` is itself the authorization to take control
+ownership and enable the motors.
 
 ## Pico quick start
 
@@ -112,16 +148,18 @@ build instructions and hardware boundaries, see [native runtime](docs/NATIVE.md)
 - `streaming/`: CSV/live protocols, Redis publication, receiver scheduling.
 - `teleop/`: Pico SDK/GMR adapter and timestamped reference buffering.
 - `safety/`: offline generation of explicitly unvalidated hardware profiles.
+- `robot/`: onboard read-only twin, LowCmd writer, diagnostics, controller.
 - `native/`: C++ runtime (`src/`, `include/`) and native tests (`tests/`).
 - `config/`: simulation-only safety profile; not a hardware approval.
 - `tests/`: Python unit and opt-in integration tests.
 - `docs/`: detailed guides, protocol descriptions and historical validation receipts.
 
-The six root Python files are **CLI entry points only**. Existing commands
+The root Python files are **CLI entry points only**. Existing commands
 (`deployment.export_policy`, `sim2sim`, `sim_bridge`, `send_motion`, `teleop_pico`,
-`make_safety_profile`) stay stable; import implementation APIs from their
-functional subpackages rather than these wrappers. Package imports do not
-initialize a device or eagerly start a simulator.
+`make_safety_profile`) stay stable, and `twin`, `teleop_g1` and `domain_probe` are
+added alongside them; import implementation APIs from their functional
+subpackages rather than these wrappers. Package imports do not initialize a
+device or eagerly start a simulator.
 
 `cmake -S deployment -B .cache/deployment/build` remains supported. Native
 executables stay in the build root; no SDKs are fetched by CMake.
@@ -142,5 +180,6 @@ robot. Keep bundles, checkpoints and generated videos outside tracked source.
 
 - [Reference protocols and timing](docs/REFERENCE_STREAM.md)
 - [Isolated DDS simulation](docs/SIMULATION.md)
+- [Onboard G1 twin and real-robot teleoperation](docs/ORIN_TELEOP.md)
 - [Historical native validation](docs/VALIDATION.md)
 - [Third-party dependencies](docs/THIRD_PARTY.md)

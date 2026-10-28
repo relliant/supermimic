@@ -3,6 +3,11 @@
 All times are host Unix seconds after the adapter maps the SDK body clock.
 source_time is acquisition progress, reference_time is the delayed first row,
 and sent_at is publication time. Refreshing one does not refresh the others.
+
+The producer and the receiver may run on different machines whose wall clocks are
+never assumed to agree: the receiver anchors on the first packet of each session
+(`ClockOffsetBaseline`) and the producer only requires the controller heartbeat
+counter to advance (`HeartbeatFreshness`). Both still detect a stalled source.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import uuid
 import numpy as np
 
 from deployment.common.contract import CONTROL_DT
+from deployment.streaming.clock import ClockOffsetBaseline, HeartbeatFreshness
 from deployment.streaming.protocol import (
     MAX_PAYLOAD_BYTES, ReferencePacket, _number, _unique_object, _validate_packet,
     packet_key, status_key,
@@ -113,6 +119,9 @@ class LivePublisher:
         self.controller_id = None
         self.last_renewal = 0.0
         self.cancel_requested = None
+        # The controller may run on another machine: require its status heartbeat
+        # to keep advancing rather than comparing its clock with ours.
+        self.heartbeat = HeartbeatFreshness()
 
     def acquire(self) -> None:
         if not self.client.set(self.lock_key, self.owner, nx=True, ex=3):
@@ -134,8 +143,9 @@ class LivePublisher:
             status = json.loads(payload)
             if (not isinstance(status, dict) or status.get("stream_mode") != "live"
                     or status.get("control_dt") != CONTROL_DT or type(status.get("goal_frames")) is not int
-                    or not 1 <= status["goal_frames"] <= 100 or not isinstance(status.get("controller_id"), str)
-                    or not -0.05 <= time.time() - _number(status.get("updated_at"), "updated_at") <= 2):
+                    or not 1 <= status["goal_frames"] <= 100 or not isinstance(status.get("controller_id"), str)):
+                raise ValueError("No recent, compatible live controller status")
+            if not self.heartbeat.observe(_number(status.get("updated_at"), "updated_at")):
                 raise ValueError("No recent, compatible live controller status")
         except (ValueError, TypeError, UnicodeError) as error:
             raise RuntimeError("Controller must be started with --stream-mode live") from error
@@ -215,6 +225,14 @@ class LiveReferenceReceiver:
         self.control_steps = 0
         self.held_steps = 0
         self.session_count = 0
+        # The producer may run on another machine. Anchor its clock domain on the
+        # first packet of each session so every freshness verdict below compares
+        # timestamps from one host only.
+        self.clock = ClockOffsetBaseline()
+
+    def source_time_now(self, wall_time: float) -> float:
+        """Express local wall time in the anchored producer clock domain."""
+        return self.clock.translate(wall_time)
 
     def stop(self, reason: str, state: str = "stopped") -> None:
         if self.session_id:
@@ -236,7 +254,18 @@ class LiveReferenceReceiver:
                 return
             if not new_session and packet.sequence <= self.sequence:
                 return
-            validate_freshness(packet, now=wall_time, max_age=self.source_timeout)
+            if new_session:
+                if self.clock.established:
+                    # Check the new session's first packet against the *existing*
+                    # anchor before re-anchoring, so a stale leftover start packet
+                    # cannot be adopted as a fresh session. A genuine resume after a
+                    # long pause still passes: both clocks advanced together.
+                    validate_freshness(packet, now=self.source_time_now(wall_time),
+                                       max_age=self.source_timeout)
+                # Anchor once per session; re-anchoring per packet would make a
+                # frozen source look fresh forever.
+                self.clock.observe(packet.sent_at, local_time=wall_time)
+            validate_freshness(packet, now=self.source_time_now(wall_time), max_age=self.source_timeout)
             if packet.state == "stop":
                 if not new_session:
                     self.sequence = packet.sequence
@@ -303,12 +332,13 @@ class LiveReferenceReceiver:
         if self.source_progress_pending:
             self.last_source_progress = monotonic_time
             self.source_progress_pending = False
-        if (not -0.05 <= wall_time - self.source_time <= self.source_timeout
+        source_now = self.source_time_now(wall_time)
+        if (not -0.05 <= source_now - self.source_time <= self.source_timeout
                 or monotonic_time - self.last_source_progress > self.source_timeout):
             self.stop("Pico body sample stopped advancing", "stale")
             return False
         candidate_time = self.epoch + self.cursor * CONTROL_DT
-        if wall_time - candidate_time > self.max_delay:
+        if source_now - candidate_time > self.max_delay:
             self.stop("Live reference delay exceeded limit; rearm without replaying backlog", "stale")
             return False
         if self.just_started:
@@ -346,13 +376,17 @@ class LiveReferenceReceiver:
 
     def status(self, *, paused: bool) -> dict:
         now = time.time()
+        source_now = self.source_time_now(now)
         return {
             "schema": "supermimic.reference.status", "version": 2, "stream_mode": "live",
             "controller_id": self.controller_id, "goal_frames": self.goal_frames, "control_dt": CONTROL_DT,
             "state": self.state, "reason": self.reason, "session_id": self.session_id,
             "sequence": self.sequence, "source_sequence": self.source_sequence,
-            "updated_at": now, "paused": paused, "source_age_seconds": now - self.source_time if self.source_time else None,
-            "reference_delay_seconds": now - self.reference_time if self.reference_time else None,
+            # updated_at stays local wall time; the producer only requires it to advance.
+            "updated_at": now, "paused": paused,
+            "source_age_seconds": source_now - self.source_time if self.source_time else None,
+            "reference_delay_seconds": source_now - self.reference_time if self.reference_time else None,
             "buffer_frames": len(self.rows), "control_steps": self.control_steps,
             "held_steps": self.held_steps, "session_count": self.session_count,
+            "clock_offset_seconds": self.clock.offset,
         }

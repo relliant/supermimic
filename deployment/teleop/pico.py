@@ -661,7 +661,8 @@ def run(args) -> None:
     from deployment.streaming.live import LivePublisher, LiveReferencePacket
     from deployment.teleop.reference import BufferedReference
 
-    client = connect_redis(args.redis_host, args.redis_port, args.redis_db)
+    client = connect_redis(args.redis_host, args.redis_port, args.redis_db,
+                           allow_remote=bool(getattr(args, "allow_remote_redis", False)))
     publisher = LivePublisher(client, args.channel, timeout=args.timeout)
     source = None
     reader = None
@@ -770,6 +771,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--redis-host", default="127.0.0.1")
     parser.add_argument("--redis-port", type=int, default=6379)
     parser.add_argument("--redis-db", type=int, default=0)
+    parser.add_argument("--allow-remote-redis", action="store_true",
+                        help="Explicitly allow a non-loopback --redis-host, e.g. the robot's onboard relay")
     parser.add_argument("--channel", default=DEFAULT_CHANNEL)
     args = parser.parse_args(argv)
     try:
