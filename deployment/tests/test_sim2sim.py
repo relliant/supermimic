@@ -10,6 +10,8 @@ from deployment.simulation import sim2sim
 from deployment.common.contract import DEFAULT_JOINT_POSITION, G1_JOINT_NAMES, build_goals
 from deployment.streaming.receiver import ReferenceReceiver
 from deployment.streaming.protocol import ReferencePacket
+from deployment.robot.gains import ControllerGains
+from deployment.simulation.standing import StandingDiagnostic
 
 
 class RecordingPolicy:
@@ -215,7 +217,7 @@ def test_headless_cli_records_actual_state_and_exact_time(simulation, monkeypatc
     assert sim2sim.main([
         '--policy', str(simulation.policy.path), '--motion', str(simulation.clip.path),
         '--mjcf', str(simulation.mjcf), '--headless', '--no-realtime', '--seconds', '0.06',
-        '--record', str(trajectory_path), '--metrics', str(metrics_path),
+        '--record', str(trajectory_path), '--metrics', str(metrics_path), '--visual-hands', 'none',
     ]) == 0
     with np.load(trajectory_path, allow_pickle=False) as trajectory:
         np.testing.assert_allclose(trajectory['time'], [0, 0.02, 0.04, 0.06])
@@ -224,6 +226,94 @@ def test_headless_cli_records_actual_state_and_exact_time(simulation, monkeypatc
         assert not np.array_equal(trajectory['joint_position'][-1], trajectory['reference'][-1, 7:36])
     with pytest.raises(ValueError, match='must not exist'):
         sim2sim.validate_output(trajectory_path)
+
+
+@pytest.mark.parametrize('mode', ['direct-policy', 'robot-startup'])
+def test_standing_diagnostic_advances_physics_and_records_exact_inputs(simulation, mode):
+    gains = ControllerGains.load(simulation.mjcf)
+    gains = replace(gains, preparation_seconds=0.02, policy_blend_seconds=0.02)
+    diagnostic = StandingDiagnostic(simulation, gains, mode, 0.04)
+    report = diagnostic.run()
+    assert report['phases']['standing']['ticks'] == 2
+    assert report['phases']['standing']['physics_steps'] == 20
+    assert report['total_inference_ticks'] >= 2
+    assert report['discarded_inference_ticks'] == 0
+    assert simulation.data.time == pytest.approx(report['simulation_seconds'])
+    valid = [record for record in diagnostic.records if record['inference_valid']]
+    assert len(valid) >= 2
+    np.testing.assert_array_equal(valid[-1]['history'], simulation.policy.calls[-1][0])
+    np.testing.assert_array_equal(valid[-1]['goal'], simulation.policy.calls[-1][1])
+    assert report['success_evaluated'] is False
+
+
+@pytest.mark.parametrize('mode,phase', [('direct-policy', 'standing'), ('robot-startup', 'blend')])
+def test_standing_diagnostic_fails_fast_on_bad_policy(simulation, mode, phase):
+    gains = replace(ControllerGains.load(simulation.mjcf),
+                    preparation_seconds=0.02, policy_blend_seconds=0.02)
+    simulation.policy.infer = lambda history, goal: (_ for _ in ()).throw(ValueError('nonfinite'))
+    diagnostic = StandingDiagnostic(simulation, gains, mode, 0.04)
+    with pytest.raises(RuntimeError, match=f'inference failed during {phase}'):
+        diagnostic.run()
+    assert diagnostic.tick <= 2
+
+
+def test_standing_record_is_bounded_without_stopping_physics(simulation, tmp_path, monkeypatch):
+    def unexpected_reset(*args, **kwargs):
+        pytest.fail('Standing must not reset physics after initialization')
+
+    monkeypatch.setattr(simulation, 'reset', unexpected_reset)
+    gains = replace(ControllerGains.load(simulation.mjcf),
+                    preparation_seconds=0.02, policy_blend_seconds=0.02)
+    diagnostic = StandingDiagnostic(simulation, gains, 'robot-startup', 0.1, max_record_samples=2)
+    report = diagnostic.run()
+    assert report['record_samples'] == 2 and report['record_truncated']
+    assert report['phases']['standing']['ticks'] == 5
+    assert simulation.data.time == pytest.approx(report['total_control_ticks'] * 0.02)
+    path = tmp_path / 'bounded.npz'
+    diagnostic.save_record(path)
+    with np.load(path, allow_pickle=False) as records:
+        assert records['history'].shape == (2, simulation.policy.history_length, 99)
+        assert len(records['time']) == 2
+    with pytest.raises(FileExistsError):
+        diagnostic.save_record(path)
+
+
+@pytest.mark.parametrize('mode', ['direct-policy', 'robot-startup'])
+def test_standing_cli_never_enters_transport_loop(simulation, tmp_path, monkeypatch, mode):
+    import json
+    from deployment.streaming import receiver
+    from deployment.robot import lowcmd, lowstate
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Standing diagnostic must not initialize a transport or motor writer')
+
+    monkeypatch.setattr(receiver, 'run_stream_simulation', forbidden)
+    monkeypatch.setattr(receiver, 'connect_redis', forbidden)
+    monkeypatch.setattr(lowstate.LowStateMonitor, '__init__', forbidden)
+    monkeypatch.setattr(lowcmd.LowCommandWriter, '__init__', forbidden)
+    monkeypatch.setattr(sim2sim, 'OnnxPolicy', lambda path: simulation.policy)
+    profile = tmp_path / 'gains.json'
+    profile.write_text(json.dumps({'preparation_seconds': 0.02, 'policy_blend_seconds': 0.02}))
+    metrics, record = tmp_path / 'metrics.json', tmp_path / 'record.npz'
+    assert sim2sim.main([
+        '--policy', str(simulation.policy.path), '--mjcf', str(simulation.mjcf),
+        '--stand-diagnostic', mode, '--headless', '--seconds', '0.04',
+        '--gains-profile', str(profile), '--visual-hands', 'none',
+        '--metrics', str(metrics), '--record', str(record),
+    ]) == 0
+    report = json.loads(metrics.read_text())
+    assert report['mode'] == mode and report['phases']['standing']['ticks'] == 2
+    with np.load(record, allow_pickle=False) as data:
+        assert int(data['inference_valid'].sum()) == report['total_inference_ticks']
+
+
+def test_standing_diagnostic_cli_rejects_unsupported_gui_and_pacing(simulation):
+    with pytest.raises(SystemExit):
+        sim2sim.main(['--policy', str(simulation.policy.path), '--stand-diagnostic', 'direct-policy',
+                      '--seconds', '0.02'])
+    with pytest.raises(SystemExit):
+        sim2sim.main(['--policy', str(simulation.policy.path), '--stand-diagnostic', 'direct-policy',
+                      '--seconds', '0.02', '--headless', '--no-realtime'])
 
 
 @pytest.mark.parametrize('goal_width,output_name', [(74, 'action'), (146, 'wrong_action')])

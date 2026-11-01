@@ -1,11 +1,14 @@
 """LowCmd field parity, verbatim target pass-through, and the writer loop."""
 
 from types import SimpleNamespace
+import signal
+import threading
 
 import numpy as np
 import pytest
 
 from deployment.robot.gains import ControllerGains
+from deployment.robot.lifecycle import defer_sigint
 from deployment.robot.lowcmd import (
     CommandMailbox, LowCommandWriter, build_low_command,
 )
@@ -247,3 +250,208 @@ def test_mailbox_hands_off_copies_not_references():
     np.testing.assert_allclose(command.position, 0.0)
     assert command.age_seconds(now=1.5) == pytest.approx(0.5)
     assert mailbox.stores == 1
+
+
+def make_fresh_snapshot():
+    return SimpleNamespace(
+        joint_velocity=np.full(JOINT_COUNT, 0.5),
+        joint_position=np.zeros(JOINT_COUNT),
+        mode_machine=5,
+        age_seconds=lambda now=None: 0.0,
+    )
+
+
+@pytest.mark.parametrize("blocked_phase", ["publishing", "damping"])
+def test_stop_timeout_retains_live_writer_until_released(gains, blocked_phase):
+    entered_publish = threading.Event()
+    release_publish = threading.Event()
+    clock = FakeClock()
+    snapshot = make_fresh_snapshot()
+
+    def publish(message):
+        phase = "damping" if message.motor_cmd[0].kp == 0.0 else "publishing"
+        if phase == blocked_phase:
+            entered_publish.set()
+            assert release_publish.wait(timeout=2.0), "test did not release publisher"
+        if blocked_phase == "damping" and phase == "publishing":
+            writer._stop.set()
+
+    writer = LowCommandWriter(
+        publish, gains, snapshot_supplier=lambda: snapshot, factory=make_low_cmd,
+        clock=clock.monotonic, sleep=clock.sleep,
+    )
+    writer.mailbox.store(np.zeros(JOINT_COUNT))
+    writer.start()
+    original_thread = writer._thread
+    try:
+        assert entered_publish.wait(timeout=1.0)
+        with pytest.raises(RuntimeError, match="publisher must remain open"):
+            writer.stop(timeout=0.0)
+        assert writer._thread is original_thread
+        assert writer.is_running
+        assert not writer.finished
+        assert not writer.is_joined
+        statistics = writer.statistics()
+        assert statistics["active"] is True
+        assert statistics["finished"] is False
+        assert statistics["joined"] is False
+        assert statistics["error"] is None
+    finally:
+        release_publish.set()
+        writer.stop(timeout=1.0)
+    assert writer._thread is None
+    assert not writer.is_running
+    assert writer.finished
+    assert writer.is_joined
+    sends_after_join = writer.sends + writer.damping_sends
+    writer.stop(timeout=0.0)
+    assert writer.sends + writer.damping_sends == sends_after_join
+    assert writer.statistics()["active"] is False
+    assert writer.statistics()["finished"] is True
+    assert writer.statistics()["joined"] is True
+    with pytest.raises(RuntimeError, match="cannot be restarted"):
+        writer.start()
+
+
+@pytest.mark.parametrize("damping_fails", [False, True])
+def test_publish_failure_attempts_damping_and_records_both_errors(
+        gains, damping_fails, monkeypatch):
+    thread_failures = []
+    monkeypatch.setattr(threading, "excepthook", thread_failures.append)
+    clock = FakeClock()
+    published = []
+    snapshot = make_fresh_snapshot()
+
+    def publish(message):
+        if message.motor_cmd[0].kp != 0.0:
+            raise RuntimeError("primary publish failure")
+        if damping_fails:
+            raise ValueError("damping publish failure")
+        published.append(message)
+
+    writer = LowCommandWriter(
+        publish, gains, snapshot_supplier=lambda: snapshot, factory=make_low_cmd,
+        clock=clock.monotonic, sleep=clock.sleep,
+    )
+    writer.mailbox.store(np.zeros(JOINT_COUNT))
+    writer.start()
+    try:
+        assert writer._finished.wait(timeout=1.0)
+        assert writer.finished
+        assert not writer.is_joined  # Completion alone does not release the handle.
+    finally:
+        writer.stop(timeout=1.0)
+    assert thread_failures == []
+    assert writer.finished and writer.is_joined
+    assert "publishing failed: RuntimeError: primary publish failure" in writer.error
+    assert writer.statistics()["error"] == writer.error
+    if damping_fails:
+        assert "damping failed: ValueError: damping publish failure" in writer.error
+        assert writer.damping_sends == 0
+    else:
+        assert published
+        assert writer.damping_sends == len(published)
+        assert "damping failed" not in writer.error
+        assert clock.elapsed < gains.shutdown_seconds + writer.period
+
+
+@pytest.mark.parametrize("phase", ["publishing", "damping"])
+def test_writer_does_not_swallow_base_exceptions(gains, phase):
+    def publish(message):
+        raise KeyboardInterrupt("not a normal writer failure")
+
+    writer = LowCommandWriter(
+        publish, gains, snapshot_supplier=make_fresh_snapshot, factory=make_low_cmd,
+    )
+    writer.mailbox.store(np.zeros(JOINT_COUNT))
+    if phase == "damping":
+        writer._stop.set()
+    with pytest.raises(KeyboardInterrupt, match="not a normal writer failure"):
+        writer._run()
+    assert writer.finished
+    assert writer.error is None
+
+
+def test_stop_before_start_is_idempotent_and_prevents_start(gains):
+    writer = LowCommandWriter(lambda message: None, gains, factory=make_low_cmd)
+    writer.stop()
+    writer.stop()
+    assert writer.is_joined
+    assert not writer.finished
+    assert not writer.is_running
+    with pytest.raises(RuntimeError, match="cannot be restarted"):
+        writer.start()
+
+
+def test_stop_shields_sigint_through_the_default_join(gains, capsys):
+    previous_handler = signal.getsignal(signal.SIGINT)
+    delivered_signals = []
+    join_timeouts = []
+
+    def custom_handler(signum, frame):
+        delivered_signals.append(signum)
+
+    def join(*, timeout):
+        join_timeouts.append(timeout)
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+
+    writer = LowCommandWriter(lambda message: None, gains, factory=make_low_cmd)
+    writer._thread = SimpleNamespace(join=join, is_alive=lambda: False)
+    signal.signal(signal.SIGINT, custom_handler)
+    try:
+        writer.stop()
+        assert signal.getsignal(signal.SIGINT) is custom_handler
+        assert delivered_signals == []
+        assert join_timeouts == [2.0 + gains.shutdown_seconds]
+        assert writer.is_joined
+        assert capsys.readouterr().err.count("Shutdown in progress") == 1
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+
+def test_defer_sigint_nests_and_restores_handler_after_exception(capsys):
+    previous_handler = signal.getsignal(signal.SIGINT)
+    delivered_signals = []
+
+    def custom_handler(signum, frame):
+        delivered_signals.append(signum)
+
+    signal.signal(signal.SIGINT, custom_handler)
+    try:
+        with pytest.raises(ValueError, match="cleanup error"):
+            with defer_sigint():
+                signal.raise_signal(signal.SIGINT)
+                outer_handler = signal.getsignal(signal.SIGINT)
+                with defer_sigint():
+                    signal.raise_signal(signal.SIGINT)
+                assert signal.getsignal(signal.SIGINT) is outer_handler
+                signal.raise_signal(signal.SIGINT)
+                raise ValueError("cleanup error")
+        assert signal.getsignal(signal.SIGINT) is custom_handler
+        assert delivered_signals == []
+        assert capsys.readouterr().err.count("Shutdown in progress") == 1
+        signal.raise_signal(signal.SIGINT)
+        assert delivered_signals == [signal.SIGINT]
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+
+def test_defer_sigint_does_not_change_handlers_on_worker_threads(monkeypatch):
+    original_handler = signal.getsignal(signal.SIGINT)
+    completed = []
+
+    def unexpected_signal_change(*arguments):
+        raise AssertionError("worker must not install a signal handler")
+
+    def run_worker():
+        with defer_sigint():
+            completed.append(signal.getsignal(signal.SIGINT))
+
+    monkeypatch.setattr(signal, "signal", unexpected_signal_change)
+    worker = threading.Thread(target=run_worker)
+    worker.start()
+    worker.join(timeout=1.0)
+    assert not worker.is_alive()
+    assert completed == [original_handler]
+    assert signal.getsignal(signal.SIGINT) is original_handler

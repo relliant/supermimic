@@ -187,6 +187,7 @@ def map_joints(model: Any, joint_names: tuple[str, ...]) -> JointMapping:
 
 def build_model(
     mjcf: str | Path, bundle: SimulationBundle, *, preserve_visual_only: bool = False,
+    hand_visuals: str | Path | None = None,
 ) -> tuple[Any, Any, JointMapping]:
     """Load the original path with MjSpec, retaining compiler/include asset bases."""
     import mujoco
@@ -220,6 +221,14 @@ def build_model(
             ancestor = ancestor.parent
         geometry.contype = 1 if ancestor is root_body else 2
         geometry.conaffinity = 2 if ancestor is root_body else 1
+    # Draw the optional dexterous hands last, so the mask rewrite above cannot reach them:
+    # they stay visual-only and add no mass, DOF or contact to the simulated robot.
+    hand_geoms = []
+    if hand_visuals is not None:
+        from deployment.simulation.hand_visuals import add_visual_hands
+
+        hand_geoms = add_visual_hands(specification, hand_visuals,
+                                      target_dir=Path(mjcf).resolve().parent)
     model = specification.compile()
     mapping = map_joints(model, bundle.joint_names)
     model.opt.timestep = PHYSICS_DT
@@ -233,6 +242,10 @@ def build_model(
     robot_geoms = robot_bodies[model.geom_bodyid]
     if model.npair and np.any(robot_geoms[model.pair_geom1] & robot_geoms[model.pair_geom2]):
         raise ValueError("Explicit robot-robot contact pairs bypass self-collision masks; remove them")
+    if hand_geoms:
+        from deployment.simulation.hand_visuals import verify_visual_hands
+
+        verify_visual_hands(model, hand_geoms)
     data = mujoco.MjData(model)
     reset_from_reference(model, data, mapping, bundle.reference[0])
     return model, data, mapping

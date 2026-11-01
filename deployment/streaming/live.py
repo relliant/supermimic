@@ -7,14 +7,13 @@ and sent_at is publication time. Refreshing one does not refresh the others.
 The producer and the receiver may run on different machines whose wall clocks are
 never assumed to agree: the receiver anchors on the first packet of each session
 (`ClockOffsetBaseline`) and the producer only requires the controller heartbeat
-counter to advance (`HeartbeatFreshness`). Both still detect a stalled source.
+counter to advance (`HeartbeatFreshness`). Reference ages are diagnostic only.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import math
 import time
 import uuid
 
@@ -26,7 +25,19 @@ from deployment.streaming.protocol import (
     MAX_PAYLOAD_BYTES, ReferencePacket, _number, _unique_object, _validate_packet,
     packet_key, status_key,
 )
-from deployment.streaming.motion import _PUBLISH, _RELEASE_LOCK, _RENEW_LOCK
+from deployment.streaming.motion import _RELEASE_LOCK
+
+# Live references and owner locks have no TTL. CSV publication stays unchanged.
+_PUBLISH = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+local raw = redis.call('get', KEYS[2])
+if not raw then return 0 end
+local valid, status = pcall(cjson.decode, raw)
+if not valid or type(status) ~= 'table' then return 0 end
+if status.controller_id ~= ARGV[2] then return 0 end
+redis.call('set', KEYS[3], ARGV[3])
+return 1
+"""
 
 
 @dataclass
@@ -74,8 +85,7 @@ class LiveReferencePacket:
         return payload
 
 
-def decode_live(payload: bytes, goal_frames: int, *, now: float, max_age: float,
-                check_freshness: bool = True) -> LiveReferencePacket:
+def decode_live(payload: bytes, goal_frames: int) -> LiveReferencePacket:
     if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_PAYLOAD_BYTES:
         raise ValueError("Live payload must be bounded bytes")
     try:
@@ -90,52 +100,29 @@ def decode_live(payload: bytes, goal_frames: int, *, now: float, max_age: float,
         raise ValueError("Expected version-2 live reference at 20 ms")
     packet = LiveReferencePacket(**message)
     packet.validate(goal_frames)
-    if check_freshness:
-        validate_freshness(packet, now=now, max_age=max_age)
     return packet
-
-
-def validate_freshness(packet: LiveReferencePacket, *, now: float, max_age: float) -> None:
-    now = _number(now, "now")
-    max_age = _number(max_age, "max_age")
-    if max_age <= 0:
-        raise ValueError("max_age must be positive")
-    # Stopping a stale source is always permitted for the owning session;
-    # freshness of its stop publication still matters.
-    timestamps = (packet.sent_at,) if packet.state == "stop" else (packet.sent_at, packet.source_time)
-    for timestamp in timestamps:
-        age = now - timestamp
-        if age > max_age or age < -0.05:
-            raise ValueError("Live packet/source sample is stale or future-dated")
 
 
 class LivePublisher:
     """Owner-checked latest-only publication; only start uses an ACK handshake."""
 
-    def __init__(self, client, channel: str, timeout: float = 10):
-        self.client, self.channel, self.timeout = client, channel, timeout
+    def __init__(self, client, channel: str):
+        self.client, self.channel = client, channel
         self.owner = uuid.uuid4().hex
         self.lock_key = channel + ":publisher"
         self.controller_id = None
-        self.last_renewal = 0.0
+        self.acquired = False
         self.cancel_requested = None
         # The controller may run on another machine: require its status heartbeat
         # to keep advancing rather than comparing its clock with ours.
         self.heartbeat = HeartbeatFreshness()
 
     def acquire(self) -> None:
-        if not self.client.set(self.lock_key, self.owner, nx=True, ex=3):
+        if not self.client.set(self.lock_key, self.owner, nx=True):
             raise RuntimeError("Another producer owns this channel")
-        self.last_renewal = time.monotonic()
-
-    def _renew(self) -> None:
-        if time.monotonic() - self.last_renewal >= 0.75:
-            if not self.client.eval(_RENEW_LOCK, 1, self.lock_key, self.owner):
-                raise RuntimeError("Live publisher lease lost")
-            self.last_renewal = time.monotonic()
+        self.acquired = True
 
     def read_status(self) -> dict | None:
-        self._renew()
         payload = self.client.get(status_key(self.channel))
         if payload is None:
             return None
@@ -154,17 +141,16 @@ class LivePublisher:
         return status
 
     def wait_ready(self) -> dict:
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
+        while True:
+            if self.cancel_requested is not None and self.cancel_requested():
+                raise RuntimeError("Waiting for controller cancelled by operator")
             status = self.read_status()
-            if status is not None:
+            if status is not None and status.get("input_ready", True):
                 self.controller_id = status["controller_id"]
                 return status
             time.sleep(0.02)
-        raise TimeoutError("No live controller heartbeat")
 
     def publish(self, packet: LiveReferencePacket) -> None:
-        self._renew()
         # Never rewrite source_time or source_sequence on retries.
         if not self.client.eval(_PUBLISH, 3, self.lock_key, status_key(self.channel), packet_key(self.channel),
                                 self.owner, self.controller_id, packet.encode()):
@@ -174,8 +160,7 @@ class LivePublisher:
         if self.cancel_requested is not None and self.cancel_requested():
             raise RuntimeError("Live start cancelled by operator")
         self.publish(packet)
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
+        while True:
             if self.cancel_requested is not None and self.cancel_requested():
                 raise RuntimeError("Live start cancelled by operator")
             status = self.read_status()
@@ -185,26 +170,22 @@ class LivePublisher:
                 if status.get("sequence", -1) >= packet.sequence:
                     return
             time.sleep(0.01)
-        raise TimeoutError("Live start was not acknowledged")
 
     def close(self, packet: LiveReferencePacket | None = None) -> None:
         try:
             if packet is not None:
                 self.publish(packet)
         finally:
-            self.client.eval(_RELEASE_LOCK, 1, self.lock_key, self.owner)
+            if self.acquired:
+                self.client.eval(_RELEASE_LOCK, 1, self.lock_key, self.owner)
+                self.acquired = False
 
 
 class LiveReferenceReceiver:
     """Rolling timeline ingestion plus an independent, deterministic control tick."""
 
-    def __init__(self, controller_id: str, goal_frames: int, *, source_timeout: float = 0.5,
-                 hold_timeout: float = 0.12, max_delay: float = 1.0):
-        for setting in (source_timeout, hold_timeout, max_delay):
-            if not math.isfinite(setting) or setting <= 0:
-                raise ValueError("Live timeouts/delay must be finite and positive")
+    def __init__(self, controller_id: str, goal_frames: int):
         self.controller_id, self.goal_frames = controller_id, goal_frames
-        self.source_timeout, self.hold_timeout, self.max_delay = source_timeout, hold_timeout, max_delay
         self.session_id = None
         self.sequence = -1
         self.source_sequence = -1
@@ -245,8 +226,7 @@ class LiveReferenceReceiver:
         if payload is None:
             return
         try:
-            packet = decode_live(payload, self.goal_frames, now=wall_time, max_age=self.source_timeout,
-                                 check_freshness=False)
+            packet = decode_live(payload, self.goal_frames)
             if packet.controller_id != self.controller_id or packet.session_id in self.closed_sessions:
                 return
             new_session = packet.session_id != self.session_id
@@ -255,17 +235,8 @@ class LiveReferenceReceiver:
             if not new_session and packet.sequence <= self.sequence:
                 return
             if new_session:
-                if self.clock.established:
-                    # Check the new session's first packet against the *existing*
-                    # anchor before re-anchoring, so a stale leftover start packet
-                    # cannot be adopted as a fresh session. A genuine resume after a
-                    # long pause still passes: both clocks advanced together.
-                    validate_freshness(packet, now=self.source_time_now(wall_time),
-                                       max_age=self.source_timeout)
-                # Anchor once per session; re-anchoring per packet would make a
-                # frozen source look fresh forever.
+                # Clock translation is retained only for age/delay diagnostics.
                 self.clock.observe(packet.sent_at, local_time=wall_time)
-            validate_freshness(packet, now=self.source_time_now(wall_time), max_age=self.source_timeout)
             if packet.state == "stop":
                 if not new_session:
                     self.sequence = packet.sequence
@@ -298,8 +269,10 @@ class LiveReferenceReceiver:
             offset = round(offset_float)
             if abs(offset_float - offset) > 1e-3:
                 raise ValueError("Live chunk is not aligned with the session's 20 ms grid")
-            if offset > self.cursor or offset < -128:
-                raise ValueError("Reference gap/backlog requires a new session")
+            if offset > self.cursor:
+                # Resume at actually buffered data after a gap; do not fabricate
+                # missing rows or end the session because its cursor fell behind.
+                self.cursor = offset
             self.rows.update({offset + index: row.copy() for index, row in enumerate(packet.reference)})
             self.rows = {index: row for index, row in self.rows.items()
                          if self.cursor - 5 <= index <= self.cursor + 127}
@@ -332,15 +305,7 @@ class LiveReferenceReceiver:
         if self.source_progress_pending:
             self.last_source_progress = monotonic_time
             self.source_progress_pending = False
-        source_now = self.source_time_now(wall_time)
-        if (not -0.05 <= source_now - self.source_time <= self.source_timeout
-                or monotonic_time - self.last_source_progress > self.source_timeout):
-            self.stop("Pico body sample stopped advancing", "stale")
-            return False
         candidate_time = self.epoch + self.cursor * CONTROL_DT
-        if source_now - candidate_time > self.max_delay:
-            self.stop("Live reference delay exceeded limit; rearm without replaying backlog", "stale")
-            return False
         if self.just_started:
             self.just_started = False
             return False  # Publish start ACK before attempting the first physical step.
@@ -350,9 +315,6 @@ class LiveReferenceReceiver:
                 return False
             if self.holding_since is None:
                 self.holding_since = monotonic_time
-            if monotonic_time - self.holding_since >= self.hold_timeout:
-                self.stop("Lookahead underrun exceeded bounded hold", "stale")
-                return False
             window = self.last_window
             self.reference_time = self.last_window_time
             self.state, self.reason = "holding", "reference cursor held; robot feedback/control continues"
@@ -389,4 +351,5 @@ class LiveReferenceReceiver:
             "buffer_frames": len(self.rows), "control_steps": self.control_steps,
             "held_steps": self.held_steps, "session_count": self.session_count,
             "clock_offset_seconds": self.clock.offset,
+            "reference_time_limits": False,
         }

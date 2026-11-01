@@ -153,7 +153,7 @@ def test_duplicate_regression_gaps_metadata_and_clear_rearm():
     np.testing.assert_array_equal(position, original)
     assert not buffer.add(position, source_sequence=12, source_time=100)
     assert buffer.diagnostics["duplicates"] == 1
-    for sequence, timestamp in [(11, 100.01), (12, 100.01), (13, 100), (13, 99.99), (13, 100.151)]:
+    for sequence, timestamp in [(11, 100.01), (12, 100.01), (13, 100), (13, 99.99)]:
         with pytest.raises(ValueError, match="regression|gap"):
             buffer.add(position, source_sequence=sequence, source_time=timestamp)
         assert buffer.source_sequence == 12
@@ -183,7 +183,8 @@ def test_history_and_raw_storage_remain_bounded_during_long_stream():
         reference_time, rows = chunk
         assert (len(rows) - 1) * CONTROL_DT <= buffer.history_seconds + 1e-9
         assert reference_time <= buffer.source_time - 0.5 or elapsed < 0.6
-        assert buffer.diagnostics["raw_duration_seconds"] <= buffer.diagnostics["raw_retention_limit_seconds"] + 1e-6
+        # One preceding interpolation bracket may sit outside the retained window.
+        assert buffer.diagnostics["raw_duration_seconds"] <= buffer.diagnostics["raw_retention_window_seconds"] + 0.01 + 1e-6
         assert buffer.diagnostics["raw_samples"] <= 175
         if previous_chunk is not None:
             previous_time, previous_rows = previous_chunk
@@ -206,8 +207,20 @@ def test_invalid_inputs_do_not_seed_or_mutate_buffer():
         with pytest.raises(ValueError):
             buffer.add(analytic_qpos(0), source_sequence=sequence, source_time=timestamp)
         assert buffer.source_time is None
-    for options in [{"filter_tau": -1}, {"jitter_margin": -1}, {"max_gap": 0}, {"history_seconds": 0.01}, {"filter_tau": np.nan}]:
+    for options in [{"filter_tau": -1}, {"jitter_margin": -1}, {"history_seconds": 0.01}, {"filter_tau": np.nan}]:
         with pytest.raises(ValueError):
             BufferedReference(2, **options)
     with pytest.raises(ValueError):
         BufferedReference(True)
+
+
+def test_long_sample_gap_does_not_require_rearming():
+    buffer = BufferedReference(10, recenter=False)
+    for sequence, elapsed in enumerate((0, 0.02, 0.04, 60, 60.02, 60.04)):
+        assert buffer.add(analytic_qpos(elapsed), source_sequence=sequence,
+                          source_time=UNIX_START + elapsed)
+        buffer.chunk()
+    reference_time, rows = buffer.chunk()
+    assert len(rows) >= 11
+    assert np.isfinite(rows).all()
+    assert reference_time + (len(rows) - 1) * CONTROL_DT <= buffer.source_time

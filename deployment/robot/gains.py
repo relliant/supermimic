@@ -8,8 +8,8 @@ Per-joint gains, action scale and the default pose come from the same
 ``robot_parameters`` source that produced the exported policy, so the hardware
 loop uses the trained actuator constants rather than a second hand-maintained
 copy. A profile file may override them, and may optionally pin the exact policy
-file by SHA256, but there are no command-shaping parameters here: the policy
-output is published unchanged.
+file by SHA256. Fixed standing preparation and policy handover durations are
+explicit transition parameters; steady-state policy output stays unchanged.
 """
 
 from __future__ import annotations
@@ -90,6 +90,8 @@ class ControllerGains:
     reentry_seconds: float
     shutdown_seconds: float
     maximum_start_position_error: float
+    standing_joint_position: np.ndarray
+    policy_blend_seconds: float
     policy_sha256: str | None = None
     provenance: dict = field(default_factory=dict)
 
@@ -165,6 +167,12 @@ class ControllerGains:
                 raise ValueError(f"{name} must be strictly positive")
         if np.any(position_lower >= position_upper):
             raise ValueError("position_lower must be strictly less than position_upper")
+        standing_position = _joint_vector(
+            profile.get("standing_joint_position", parameters["default_joint_position"]),
+            "standing_joint_position",
+        )
+        if np.any(standing_position < position_lower) or np.any(standing_position > position_upper):
+            raise ValueError("standing_joint_position must lie within the configured joint ranges")
 
         return cls(
             kp=kp, kd=kd, damping_kd=damping_kd, torque_limit=torque_limit,
@@ -182,6 +190,8 @@ class ControllerGains:
             shutdown_seconds=_positive_number(profile, "shutdown_seconds", 0.2),
             maximum_start_position_error=_positive_number(
                 profile, "maximum_start_position_error", 0.35),
+            standing_joint_position=standing_position,
+            policy_blend_seconds=_positive_number(profile, "policy_blend_seconds", 2.0),
             policy_sha256=None if expected_policy is None else expected_policy.lower(),
             provenance={
                 "mjcf": str(mjcf_path),
@@ -206,6 +216,8 @@ class ControllerGains:
             "state_timeout_ms": self.state_timeout_ms,
             "inference_timeout_ms": self.inference_timeout_ms,
             "preparation_seconds": self.preparation_seconds,
+            "standing_joint_position": self.standing_joint_position.tolist(),
+            "policy_blend_seconds": self.policy_blend_seconds,
             "reentry_seconds": self.reentry_seconds,
             "shutdown_seconds": self.shutdown_seconds,
             "maximum_start_position_error": self.maximum_start_position_error,

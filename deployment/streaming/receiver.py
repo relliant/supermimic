@@ -108,10 +108,9 @@ def run_stream_simulation(simulation, arguments) -> None:
 
     controller_id = uuid.uuid4().hex
     live = arguments.stream_mode == "live"
-    receiver = (LiveReferenceReceiver(
-        controller_id, simulation.policy.goal_frames, source_timeout=arguments.reference_timeout,
-        hold_timeout=arguments.hold_timeout, max_delay=arguments.max_reference_delay,
-    ) if live else ReferenceReceiver(controller_id, simulation.policy.goal_frames, arguments.reference_timeout))
+    receiver = (LiveReferenceReceiver(controller_id, simulation.policy.goal_frames)
+                if live else ReferenceReceiver(controller_id, simulation.policy.goal_frames,
+                                                arguments.reference_timeout))
     if live:
         # Initialize lazy ORT/torch/MuJoCo work before advertising a real-time
         # receiver. This discarded simulation-only warm-up is fully reset and
@@ -120,11 +119,13 @@ def run_stream_simulation(simulation, arguments) -> None:
         simulation.reset()
     client = connect_redis(arguments.redis_host, arguments.redis_port, arguments.redis_db)
     controller_lock = arguments.channel + ":controller"
-    if not client.set(controller_lock, controller_id, nx=True, ex=3):
+    lock_options = {} if live else {"ex": 3}
+    if not client.set(controller_lock, controller_id, nx=True, **lock_options):
         client.close()
         raise RuntimeError("Another controller owns this channel; use a different --channel")
     compare_delete = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
     compare_expire = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], 3) else return 0 end"
+    compare_owner = "if redis.call('get', KEYS[1]) == ARGV[1] then return 1 else return 0 end"
     key_events: queue.SimpleQueue[int] = queue.SimpleQueue()
     reports = []
     recording = TrajectoryRecorder() if arguments.record else None
@@ -178,7 +179,8 @@ def run_stream_simulation(simulation, arguments) -> None:
                         receiver.last_received = now
                     was_paused = paused
                     if now - last_lock_refresh >= 1:
-                        if not client.eval(compare_expire, 1, controller_lock, controller_id):
+                        if not client.eval(compare_owner if live else compare_expire,
+                                           1, controller_lock, controller_id):
                             raise RuntimeError("Controller channel ownership lost")
                         last_lock_refresh = now
                     previous_session = receiver.session_id

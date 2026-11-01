@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import hashlib
 import importlib
@@ -37,6 +38,30 @@ SDK_GETTERS = (
 
 class SourceDiscontinuity(ValueError):
     """The body clock cannot safely continue the current session."""
+
+
+class StageTimings:
+    """Constant-size diagnostic timings; never used to relax freshness checks."""
+
+    def __init__(self) -> None:
+        self.stages: dict[str, dict] = {}
+
+    @contextmanager
+    def measure(self, stage: str):
+        started_at = time.perf_counter()
+        try:
+            yield
+        finally:
+            elapsed = time.perf_counter() - started_at
+            previous = self.stages.get(stage, {})
+            self.stages[stage] = {
+                "calls": previous.get("calls", 0) + 1,
+                "last_seconds": elapsed,
+                "max_seconds": max(previous.get("max_seconds", 0.0), elapsed),
+            }
+
+    def describe(self) -> dict:
+        return {name: dict(values) for name, values in self.stages.items()}
 
 
 def _positive(value: str) -> float:
@@ -120,8 +145,7 @@ def check_environment(wbc_root: Path, mjcf: Path = DEFAULT_MJCF) -> dict:
 class BodyClock:
     """Map arbitrary-origin SDK nanoseconds to one Unix acquisition timeline."""
 
-    def __init__(self, max_gap: float = 0.15):
-        self.max_gap = max_gap
+    def __init__(self):
         self.reset()
 
     def reset(self) -> None:
@@ -150,8 +174,6 @@ class BodyClock:
                 # as a unit error. Keep the last accepted anchor unchanged so
                 # neither a duplicate nor timestamp noise refreshes freshness.
                 return None
-            if delta > self.max_gap:
-                raise SourceDiscontinuity("SDK body timestamp gap exceeded max_gap")
         if self.anchor_sequence is None:
             self.anchor_sequence = sequence
             self.anchor_unix = unix_time
@@ -159,8 +181,8 @@ class BodyClock:
             self.mapped_time = unix_time
         else:
             receipt_dt = monotonic_time - self.previous_monotonic
-            if receipt_dt < 0 or abs(delta - receipt_dt) > 0.5:
-                raise SourceDiscontinuity("SDK body nanosecond clock diverged from acquisition clock")
+            if receipt_dt < 0:
+                raise SourceDiscontinuity("Host monotonic clock regressed")
             predicted = self.mapped_time + delta
             host_acquisition_time = self.anchor_unix + monotonic_time - self.anchor_monotonic
             # Slew at <=1000 ppm on *new body samples only*. This tracks normal
@@ -312,9 +334,9 @@ class XRoboSource:
 class LatestBodyReader:
     """Bounded single-sample mailbox; pose equality never means clock staleness."""
 
-    def __init__(self, source: XRoboSource, *, max_gap: float = 0.15, poll_interval: float = 0.002):
+    def __init__(self, source: XRoboSource, *, poll_interval: float = 0.002):
         self.source = source
-        self.clock = BodyClock(max_gap)
+        self.clock = BodyClock()
         self.poll_interval = poll_interval
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -325,6 +347,13 @@ class LatestBodyReader:
         self._controls: deque[str] = deque(maxlen=32)
         self._previous_buttons = (False, False)
         self._host_anchor: tuple[float, float] | None = None
+        self._polls = 0
+        self._empty_reads = 0
+        self._unchanged_clocks = 0
+        self._accepted_samples = 0
+        self._read_errors = 0
+        self._last_poll_seconds = 0.0
+        self._max_poll_seconds = 0.0
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._read_loop, name="pico-body-reader", daemon=True)
@@ -333,6 +362,29 @@ class LatestBodyReader:
     def snapshot(self) -> tuple[BodySample | None, int, str | None]:
         with self._lock:
             return self._latest, self._generation, self._error
+
+    def diagnostics(self, *, now: float | None = None, stale_timeout: float = 0.5) -> dict:
+        current_time = time.monotonic() if now is None else now
+        with self._lock:
+            age = (None if self._latest is None
+                   else current_time - self._latest.received_monotonic)
+            if self._error:
+                state = "error"
+            elif age is None:
+                state = "waiting"
+            elif age > stale_timeout:
+                state = "stalled"
+            else:
+                state = "fresh"
+            return {
+                "state": state, "accepted_sample_age_seconds": age,
+                "stale_timeout_seconds": stale_timeout, "polls": self._polls,
+                "empty_or_torn_reads": self._empty_reads,
+                "unchanged_clock_reads": self._unchanged_clocks,
+                "accepted_samples": self._accepted_samples, "read_errors": self._read_errors,
+                "last_poll_seconds": self._last_poll_seconds,
+                "max_poll_seconds": self._max_poll_seconds,
+            }
 
     def take_controls(self) -> list[str]:
         with self._lock:
@@ -356,9 +408,14 @@ class LatestBodyReader:
             self._previous_buttons = buttons
 
     def poll_once(self) -> None:
+        started_at = time.perf_counter()
+        with self._lock:
+            self._polls += 1
         try:
             raw = self.source.read_body()
             if raw is None:
+                with self._lock:
+                    self._empty_reads += 1
                 return
             sequence, body = raw
             monotonic_time = time.monotonic()
@@ -369,11 +426,14 @@ class LatestBodyReader:
             else:
                 source_time = self.clock.map(sequence, unix_time=time.time(), monotonic_time=monotonic_time)
             if source_time is None:
+                with self._lock:
+                    self._unchanged_clocks += 1
                 return
             sample = BodySample(int(sequence), source_time, monotonic_time, body)
             with self._lock:
                 self._latest = sample
                 self._error = None
+                self._accepted_samples += 1
         except Exception as error:
             self.clock.reset()
             with self._lock:
@@ -382,6 +442,12 @@ class LatestBodyReader:
                 if self._error != message:
                     self._generation += 1
                 self._error = message
+                self._read_errors += 1
+        finally:
+            elapsed = time.perf_counter() - started_at
+            with self._lock:
+                self._last_poll_seconds = elapsed
+                self._max_poll_seconds = max(self._max_poll_seconds, elapsed)
 
     def _read_loop(self) -> None:
         while not self._stop.is_set():
@@ -517,13 +583,12 @@ def load_adapters(wbc_root: Path, human_height: float) -> tuple[XRoboSource, GMR
 class TeleopSession:
     """Pure, testable safety state machine around ACK-start/latest-frame publish."""
 
-    def __init__(self, publisher, buffer, retargeter, packet_type, controller_id: str, *, stale_timeout: float = 0.5):
+    def __init__(self, publisher, buffer, retargeter, packet_type, controller_id: str):
         self.publisher = publisher
         self.buffer = buffer
         self.retargeter = retargeter
         self.packet_type = packet_type
         self.controller_id = controller_id
-        self.stale_timeout = stale_timeout
         self.armed = False
         self.previous_a = False
         self.session_id: str | None = None
@@ -535,13 +600,18 @@ class TeleopSession:
         self.last_reference_end = -math.inf
         self.cancel_requested = lambda: False
         self.operator_cancelled = False
+        self.timings = StageTimings()
+        self.last_source_time: float | None = None
+        self.source_gap_seconds: float | None = None
+        self.sample_age_after_retarget_seconds: float | None = None
 
     def stop(self, reason: str) -> None:
         if self.last_packet is not None:
             packet = replace(self.last_packet, state="stop", sequence=self.last_packet.sequence + 1,
                              sent_at=time.time(), reference=None)
             try:
-                self.publisher.publish(packet)
+                with self.timings.measure("redis_stop"):
+                    self.publisher.publish(packet)
             finally:
                 self.last_packet = None
                 self.session_id = None
@@ -568,6 +638,7 @@ class TeleopSession:
         restartable_state = explicit_restart and receiver_state in ("stopped", "stale")
         receiver_safe = (
             status is not None and status.get("controller_id") == self.controller_id
+            and status.get("input_ready", True)
             and status.get("stream_mode") == "live" and not status.get("paused", True)
             and (healthy_state or restartable_state)
         )
@@ -596,27 +667,33 @@ class TeleopSession:
             self.last_sequence = None if sample is None else sample.source_sequence
             self.last_reference_end = -math.inf
             self.last_publish = -math.inf
+            self.last_source_time = None
+            self.source_gap_seconds = None
+            self.sample_age_after_retarget_seconds = None
             print("Pico armed: filling fresh delayed reference buffer", flush=True)
         if not self.armed:
-            return True
-        receipt_time = self.armed_at if sample is None else sample.received_monotonic
-        if now - receipt_time > self.stale_timeout:
-            self.stop("SDK body timestamp stopped progressing")
             return True
         if sample is None or sample.source_sequence == self.last_sequence:
             return True
         self.last_sequence = sample.source_sequence
+        self.source_gap_seconds = (None if self.last_source_time is None
+                                   else sample.source_time - self.last_source_time)
+        self.last_source_time = sample.source_time
         try:
-            qpos = self.retargeter.retarget(sample.body)
+            with self.timings.measure("retarget"):
+                qpos = self.retargeter.retarget(sample.body)
+            retarget_seconds = self.timings.stages["retarget"]["last_seconds"]
+            self.sample_age_after_retarget_seconds = now - sample.received_monotonic + retarget_seconds
             if self.cancel_requested():
                 self.operator_cancelled = True
                 self.stop("operator pressed A/X during retargeting")
                 return True
-            accepted = self.buffer.add(qpos, source_sequence=sample.source_sequence, source_time=sample.source_time)
+            with self.timings.measure("buffer"):
+                accepted = self.buffer.add(qpos, source_sequence=sample.source_sequence, source_time=sample.source_time)
+                chunk = self.buffer.chunk() if accepted else None
             if not accepted:
                 self.stop("reference buffer rejected source progression")
                 return True
-            chunk = self.buffer.chunk()
             if chunk is None or now - self.last_publish < CONTROL_DT:
                 return True
             reference_time, reference = chunk
@@ -636,9 +713,11 @@ class TeleopSession:
             # Keep the pending start for interruption cleanup even before ACK.
             self.last_packet = packet
             if starting:
-                self.publisher.start(packet)
+                with self.timings.measure("redis_start_ack"):
+                    self.publisher.start(packet)
             else:
-                self.publisher.publish(packet)
+                with self.timings.measure("redis_publish"):
+                    self.publisher.publish(packet)
             self.last_publish = now
             self.last_reference_end = reference_end
         except ValueError as error:
@@ -656,6 +735,14 @@ class TeleopSession:
         self.publisher.close(packet)
 
 
+def poll_live_inputs(publisher, reader: LatestBodyReader, timings: StageTimings):
+    """Read the latest body *after* the potentially blocking Redis round trip."""
+    with timings.measure("redis_status"):
+        status = publisher.read_status()
+    sample, generation, error = reader.snapshot()
+    return status, sample, generation, error
+
+
 def run(args) -> None:
     from deployment.common.contract import robot_parameters
     from deployment.streaming.live import LivePublisher, LiveReferencePacket
@@ -663,7 +750,7 @@ def run(args) -> None:
 
     client = connect_redis(args.redis_host, args.redis_port, args.redis_db,
                            allow_remote=bool(getattr(args, "allow_remote_redis", False)))
-    publisher = LivePublisher(client, args.channel, timeout=args.timeout)
+    publisher = LivePublisher(client, args.channel)
     source = None
     reader = None
     session = None
@@ -675,27 +762,25 @@ def run(args) -> None:
             print("WARNING: SDK timestamps DISABLED (simulation debugging only). Host sampling at <=50 Hz; "
                   "cached/frozen SDK poses can appear fresh while body_available remains true.", flush=True)
         retargeter.configure_simulator_limits(simulator_parameters)
-        # SDK/GMR initialization can exceed the three-second Redis lease.
-        # Acquire ownership only once all expensive local setup has completed.
+        # Acquire persistent ownership after local setup; normal exit releases it.
         publisher.acquire()
         status = publisher.wait_ready()
         if status.get("stream_mode") != "live":
             raise RuntimeError("Receiver must be explicitly started in live stream mode")
-        reader = LatestBodyReader(source, max_gap=args.max_gap)
+        reader = LatestBodyReader(source)
         buffer = BufferedReference(status["goal_frames"], filter_tau=args.filter_tau,
-                                   jitter_margin=args.jitter_margin, max_gap=args.max_gap,
+                                   jitter_margin=args.jitter_margin,
                                    history_seconds=args.history_seconds, recenter=not args.no_recenter)
         session = TeleopSession(publisher, buffer, retargeter, LiveReferencePacket,
-                               status["controller_id"], stale_timeout=args.stale_timeout)
+                               status["controller_id"])
         session.cancel_requested = reader.has_controls
         publisher.cancel_requested = reader.has_controls
         reader.start()
         print("Right A: arm/pause; Left X: exit. No session starts automatically.", flush=True)
         last_diagnostic = -math.inf
         while True:
-            sample, generation, error = reader.snapshot()
-            # Polling through the publisher also renews its lease while idle.
-            status = publisher.read_status()
+            # Controller heartbeat remains independent of reference timing.
+            status, sample, generation, error = poll_live_inputs(publisher, reader, session.timings)
             if error and generation != session.generation:
                 print(f"Pico source: {error}", flush=True)
             controls = reader.take_controls()
@@ -711,6 +796,11 @@ def run(args) -> None:
                     "receiver_reason": None if status is None else status.get("reason"),
                     "receiver_paused": None if status is None else status.get("paused"),
                     "buffer": buffer.diagnostics,
+                    "body_reader": reader.diagnostics(now=now),
+                    "reference_time_limits": False,
+                    "timings": session.timings.describe(),
+                    "retarget_input_gap_seconds": session.source_gap_seconds,
+                    "sample_age_after_retarget_seconds": session.sample_age_after_retarget_seconds,
                 }), flush=True)
                 last_diagnostic = now
             if "exit" in controls:
@@ -756,13 +846,10 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true", help="Print offline dependency/provenance diagnostics")
     mode.add_argument("--run", action="store_true", help="Initialize existing SDK and publish to a live local receiver")
     parser.add_argument("--human-height", type=_positive, default=1.6)
-    parser.add_argument("--stale-timeout", type=_positive, default=0.5)
-    parser.add_argument("--max-gap", type=_positive, default=0.15)
     parser.add_argument("--filter-tau", type=_nonnegative, default=0.03)
     parser.add_argument("--jitter-margin", type=_nonnegative, default=0.04)
     parser.add_argument("--history-seconds", type=_positive, default=1.5)
     parser.add_argument("--no-recenter", action="store_true")
-    parser.add_argument("--timeout", type=_positive, default=10.0)
     parser.add_argument("--diag-interval", type=_nonnegative, default=2.0,
                         help="Seconds between read-only SDK/state diagnostics; 0 disables periodic output")
     parser.add_argument("--ignore-sdk-timestamps", action="store_true",

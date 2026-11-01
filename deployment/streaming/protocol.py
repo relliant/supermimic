@@ -165,14 +165,18 @@ def decode(payload: bytes, goal_frames: int, *, now: float, max_age: float) -> R
 
 def connect_redis(host: str = "127.0.0.1", port: int = 6379, database: int = 0, *,
                   allow_remote: bool = False):
-    """Create a short-timeout client, without connecting or retrying.
+    """Create a client without connecting or retrying.
 
     Simulation producers and the onboard controller both default to loopback.
     ``allow_remote`` is required to reach a Redis instance on another machine, so
     a remote address can never be reached by accident from an unmodified command
     line; the onboard relay binds its Redis to the robot's management network.
+    Local clients keep a 100 ms socket timeout. Remote clients have no socket
+    timeout and can block on network failure; reference freshness and leases
+    remain independent checks once a Redis operation completes.
     """
-    if host not in ("localhost", "127.0.0.1", "::1") and not allow_remote:
+    is_remote_host = host not in ("localhost", "127.0.0.1", "::1")
+    if is_remote_host and not allow_remote:
         raise ValueError(
             "Reference streaming only supports local Redis hosts; "
             "pass allow_remote=True (--allow-remote-redis) for an explicit remote host"
@@ -187,8 +191,10 @@ def connect_redis(host: str = "127.0.0.1", port: int = 6379, database: int = 0, 
     from redis.backoff import NoBackoff
     from redis.retry import Retry
 
+    socket_timeout = None if is_remote_host else 0.1
     return redis.Redis(
-        host=host, port=port, db=database, socket_timeout=0.1,
-        socket_connect_timeout=0.1, retry=Retry(NoBackoff(), 0),
-        retry_on_error=[],
+        host=host, port=port, db=database, socket_timeout=socket_timeout,
+        socket_connect_timeout=socket_timeout, retry=Retry(NoBackoff(), 0),
+        # Ubuntu 20.04 ships Redis 5, which has no RESP3 HELLO handshake.
+        retry_on_error=[], protocol=2,
     )

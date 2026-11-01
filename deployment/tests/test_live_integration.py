@@ -23,7 +23,7 @@ import numpy as np
 
 @unittest.skipUnless(os.environ.get('SUPERMIMIC_ONNX'), 'opt-in learned ONNX path is required')
 class LiveIntegrationTests(unittest.TestCase):
-    def test_buffered_pose_replay_and_bounded_underrun(self):
+    def test_buffered_pose_replay_indefinite_hold_and_explicit_stop(self):
         import redis
         from deployment.common.contract import load_reference
         from deployment.streaming.live import LivePublisher, LiveReferencePacket
@@ -57,10 +57,12 @@ class LiveIntegrationTests(unittest.TestCase):
                     controller = subprocess.Popen([
                         sys.executable, '-m', 'deployment.sim2sim', '--policy', str(policy),
                         '--listen', '--headless', '--stream-mode', 'live', '--redis-port', str(port),
-                        '--channel', 'supermimic:live-test', '--hold-timeout', '.12',
+                        '--channel', 'supermimic:live-test',
                         '--metrics', str(temporary / 'metrics.json'), '--record', str(temporary / 'states.npz'),
                     ], cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT)
-                    publisher = LivePublisher(client, 'supermimic:live-test', timeout=15)
+                    publisher = LivePublisher(client, 'supermimic:live-test')
+                    startup_deadline = time.monotonic() + 15
+                    publisher.cancel_requested = lambda: time.monotonic() > startup_deadline
                     publisher.acquire()
                     status = publisher.wait_ready()
                     self.assertEqual(status['state'], 'waiting')
@@ -90,15 +92,24 @@ class LiveIntegrationTests(unittest.TestCase):
                         sequence += 1
                     time.sleep(.3)
                     status = publisher.read_status()
-                    self.assertEqual(status['state'], 'stale', status)
+                    self.assertIn(status['state'], ('playing', 'holding'), status)
                     self.assertGreater(status['control_steps'], 40)
                     self.assertGreater(status['held_steps'], 0)
                     self.assertGreater(status['reference_delay_seconds'], .2)
-                    frozen_steps = status['control_steps']
+                    previous_steps = status['control_steps']
                     time.sleep(.08)
-                    self.assertEqual(publisher.read_status()['control_steps'], frozen_steps)
+                    self.assertGreater(publisher.read_status()['control_steps'], previous_steps)
+                    self.assertEqual(client.ttl('supermimic:live-test:publisher'), -1)
+                    self.assertEqual(client.ttl('supermimic:live-test:controller'), -1)
+                    self.assertEqual(client.ttl('supermimic:live-test:reference'), -1)
+                    publisher.publish(replace(packet, sequence=sequence, state='stop',
+                                              reference=None, sent_at=time.time()))
+                    time.sleep(.08)
+                    status = publisher.read_status()
+                    self.assertEqual(status['state'], 'stopped')
+                    frozen_steps = status['control_steps']
                     # Replaying an old session cannot restart physics.
-                    publisher.publish(replace(packet, sequence=sequence, sent_at=time.time()))
+                    publisher.publish(replace(packet, sequence=sequence + 1, sent_at=time.time()))
                     time.sleep(.04)
                     self.assertEqual(publisher.read_status()['control_steps'], frozen_steps)
                     controller.send_signal(signal.SIGINT)

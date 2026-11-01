@@ -96,7 +96,7 @@ class BufferedReference:
 
     def __init__(
         self, goal_frames: int, *, filter_tau: float = 0.03,
-        jitter_margin: float = 0.04, max_gap: float = 0.15,
+        jitter_margin: float = 0.04,
         history_seconds: float = 1.5, recenter: bool = True,
     ) -> None:
         if isinstance(goal_frames, (bool, np.bool_)) or not isinstance(goal_frames, Integral) or goal_frames < 1:
@@ -104,10 +104,9 @@ class BufferedReference:
         self.goal_frames = int(goal_frames)
         self.filter_tau = _finite_number(filter_tau, "filter_tau")
         self.jitter_margin = _finite_number(jitter_margin, "jitter_margin")
-        self.max_gap = _finite_number(max_gap, "max_gap")
         self.history_seconds = _finite_number(history_seconds, "history_seconds")
-        if self.filter_tau < 0 or self.jitter_margin < 0 or self.max_gap <= 0:
-            raise ValueError("filter_tau and jitter_margin must be nonnegative; max_gap must be positive")
+        if self.filter_tau < 0 or self.jitter_margin < 0:
+            raise ValueError("filter_tau and jitter_margin must be nonnegative")
         self.startup_delay_seconds = self.goal_frames * CONTROL_DT + self.jitter_margin + CONTROL_DT
         if self.history_seconds < self.startup_delay_seconds:
             raise ValueError("history_seconds must cover the startup delay and future horizon")
@@ -152,7 +151,7 @@ class BufferedReference:
             "reference_time": self._reference_time, "emitted_rows": self._last_row_count,
             "delay_seconds": self.delay_seconds, "startup_delay_seconds": self.startup_delay_seconds,
             "history_seconds": self.history_seconds,
-            "raw_retention_limit_seconds": self.history_seconds + 3 * CONTROL_DT + self.max_gap,
+            "raw_retention_window_seconds": self.history_seconds + 3 * CONTROL_DT,
         }
 
     def add(self, qpos: np.ndarray, *, source_sequence: int, source_time: float) -> bool:
@@ -171,9 +170,6 @@ class BufferedReference:
             if source_sequence <= self._source_sequence or timestamp <= self._source_time:
                 raise ValueError("source sequence/time regression; clear and rearm")
             source_dt = timestamp - self._source_time
-            timestamp_roundoff = 4 * abs(np.spacing(timestamp))
-            if source_dt > self.max_gap + timestamp_roundoff:
-                raise ValueError("source time gap exceeds max_gap; clear and rearm")
         else:
             source_dt = 0.0
         try:

@@ -15,6 +15,13 @@ XRoboToolkit PC Service. Keep the working Mac forwarding setup, when used, and
 SDK shared-library environment (including `LD_LIBRARY_PATH`) intact. Do not
 start a duplicate Redis or PC Service, or clear a shared Redis database.
 
+For the Pico -> Mac -> Linux workspace topology, see step 0 of the
+[English Quick Start](../README.md) or [Chinese Quick Start](../README.zh-CN.md).
+Run the SSH `-L` device-port tunnel on the Mac, keep PC Service and the producer
+on the workspace, and connect Pico to the Mac's LAN address on TCP 63901
+(or use the documented USB/ADB reverse variant). The SDK's 127.0.0.1:60061
+remains workspace-local; it is not the Pico app's server port.
+
 Terminal 1: start the local controller/viewer:
 
 ```bash
@@ -88,8 +95,9 @@ prefers `get_body_timestamp_ns()`. Some Pico clients omit `Body.timeStampNs`
 while supplying `Body.joints[i].t`: if the aggregate is initially zero, the
 adapter chooses the newest positive joint timestamp once and pins that joint
 for the producer's lifetime. It never substitutes the global/controller clock.
-If the selected clock freezes, becomes zero, regresses, or has implausible units,
-tracking still disarms. A different joint becoming newer does not change clocks.
+If the selected clock becomes zero or regresses, tracking still disarms. A frozen
+clock produces no new samples and is reported as stalled, but no longer disarms
+based on elapsed time. A different joint becoming newer does not change clocks.
 
 `PICO DIAG` reports `selected_body_clock`, `selected_joint_index`, and
 `selected_joint_name`. A permanently zero aggregate can therefore be compatible
@@ -182,7 +190,7 @@ Acquisition, IK, causal filtering and transport add latency; startup span is not
 the end-to-end response time. The producer sends bounded overlapping chunks;
 the receiver advances a delayed reference cursor independently at 50 Hz.
 
-## 5. Short underrun versus failure
+## 5. Missing live references and explicit stop
 
 In `PLAYING`, each 20 ms control tick constructs fresh robot observations and
 history and runs ONNX; receipt of a packet does not itself cause a physical step.
@@ -190,19 +198,20 @@ At 2 ms physics dt, each tick runs ten explicit effort-clipped PD substeps.
 
 When the next complete lookahead window is missing, `HOLDING` reuses the last
 **whole reference window**, not the last action. The reference cursor stops but
-new feedback/history/actions/physics continue for a bounded interval. Default
-limits are:
-
-- `--hold-timeout .12`: maximum short reference-window hold.
-- `--reference-timeout .5`: source acquisition age/progress timeout.
-- `--max-reference-delay 1`: refuse excessive backlog instead of catch-up replay.
-- `--max-control-lateness .15`: freeze on an excessively slow control/render tick.
+new feedback/history/actions/physics continue indefinitely. Live references no
+longer have a source-age deadline, maximum acquisition/processing gap, bounded
+underrun hold or maximum reference delay. Missing rows are not extrapolated;
+when a later buffered chunk no longer overlaps the cursor, playback resumes at
+its available rows. Timestamp regressions, malformed poses and explicit stop
+still end a session. Simulation's separate `--max-control-lateness` measures
+control/render execution time, not reference age, and is unchanged. Legacy
+simulation CLI reference timeout flags do not impose deadlines on live mode.
 
 These are simulation diagnostics, not hard-real-time guarantees. Minor overruns
 slow wall-time simulation without skipping physics; excessive stalls disarm.
 Redis disconnect ends the runner after recording the failure; restart it and
-rearm the producer. Long source outages require a fresh session even if packets
-continue to be published with newer publication times.
+rearm the producer. No reference-age stop will detect a long source outage;
+use source-age diagnostics and operator stop rather than assuming automatic exit.
 
 ## 6. Recording and verification
 
@@ -227,8 +236,8 @@ SUPERMIMIC_ONNX=checkpoints/1026_baseline_lafan/ckpt_020000.onnx \
 
 The opt-in integration test uses **recorded poses as a simulated acquisition
 source**, a temporary isolated Redis port, actual ONNX inference and MuJoCo.
-It verifies independent ticks, overlapping buffer consumption, bounded hold,
-timeout freezing, replay rejection and NPZ recording. It never initializes the
+It verifies independent ticks, overlapping buffer consumption, continuing hold,
+nonexpiring owner/reference keys, explicit stop, replay rejection and NPZ recording. It never initializes the
 XRoboToolkit SDK. Temporary services and outputs are cleaned on exit.
 
 Live Pico/GMR tracking has **not** completed qualification. After SDK installation,
@@ -240,3 +249,43 @@ The fallback still needs operator verification with the device. Synthetic
 clocks, mocked SDK tests and recorded-pose replay do not
 establish actual Pico latency, IK quality, calibration or full-motion tracking
 performance. No physical robot was accessed.
+
+## 7. Offline repairs and runtime diagnostics
+
+The producer now reads the latest body mailbox **after** waiting for Redis
+status, rather than processing the snapshot taken before the network round trip.
+After GMR returns it reports sample age but no longer disarms because of it.
+The operator subsequently requested removing reference time limits, not just
+relaxing defaults: `--max-gap`, `--stale-timeout` and producer `--timeout` have
+been removed. Readiness/start ACK waits no longer have elapsed-time deadlines.
+The onboard standing-first startup is documented in ORIN_TELEOP.md.
+
+Live producer/controller ownership uses persistent owner-checked locks, not
+three-second leases or renewal. Normal shutdown releases its own lock; crashes
+can leave a key that requires manual cleanup after confirming no process owns
+it. Live reference keys also have no TTL. Heartbeat and joint-range checks
+remain independent and enabled. The scoped live runtime was deployed during
+the shadow continuation documented in ORIN_TELEOP.md section 17; synthetic
+functionality passed but timing and actual Pico qualification remain incomplete.
+
+`PICO DIAG` adds the following bounded diagnostics (durations are seconds):
+
+- `body_reader.state`: `waiting`, `fresh`, `stalled` or `error`, based on the
+  accepted body's monotonic receipt age, not `is_body_data_available` alone.
+  Repeated body timestamps do not refresh that age.
+- Reader counters: `accepted_samples`, `unchanged_clock_reads`,
+  `empty_or_torn_reads`, `read_errors`; also last/maximum SDK polling duration.
+- `timings`: last/maximum duration and call count for `redis_status`,
+  `retarget`, `buffer`, `redis_start_ack`, `redis_publish` and
+  `redis_stop`, when those stages have run. A blocked stage cannot report its
+  duration until it returns; this is not a background network watchdog.
+- `retarget_input_gap_seconds` and `sample_age_after_retarget_seconds` distinguish
+  sparse processing from old acquisitions, without imposing a time limit.
+  These values describe the last processed sample,
+  whereas `body_reader` describes the current acquisition mailbox.
+
+These local code changes and hardware-free regression tests do not repair or
+qualify the upstream Pico/PC Service stream. Network calls remain synchronous;
+excessive RTT can still skip intermediate samples and delay operator input. Test
+real tracking and timing before claiming end-to-end shadow acceptance. Restart
+the PC producer to use the changes; no SDK service is started automatically.

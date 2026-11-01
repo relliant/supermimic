@@ -6,8 +6,11 @@
     "kp, kd, damping_kd, torque_limit, velocity_limit, position_lower, position_upper.",
     "When absent they come from deployment.common.contract.robot_parameters, which is",
     "the same source the exported policy used, so training actuator constants win.",
-    "There are deliberately no command-shaping parameters: position limits and rates",
-    "appear only in diagnostics, and the policy target is published unchanged.",
+    "Position limits and rates appear only in diagnostics; steady policy targets are unchanged.",
+    "preparation_seconds blends measured joints to a fixed standing_joint_position (trained default when omitted).",
+    "At STAND_HOLD, type s then Enter to confirm support and begin policy_blend_seconds handover.",
+    "No policy output drives the fixed-pose ramp or hold; Pico opens only after handover.",
+    "maximum_start_position_error applies to resumed Pico sessions, not the first start.",
     "policy_sha256 optionally pins the exact ONNX file and is verified at startup."
   ],
   "imu_frame": "torso_as_pelvis",
@@ -17,6 +20,7 @@
   "state_timeout_ms": 100.0,
   "inference_timeout_ms": 20.0,
   "preparation_seconds": 3.0,
+  "policy_blend_seconds": 2.0,
   "reentry_seconds": 2.0,
   "shutdown_seconds": 0.2,
   "maximum_start_position_error": 0.35

@@ -2,8 +2,8 @@
 
 Design boundaries that this module deliberately keeps:
 
-* The published target is ``q0 + action_scale * action`` with no clipping, rate
-  limiting or reshaping.
+* Steady policy targets are ``q0 + action_scale * action`` without clipping.
+  Startup and session transitions explicitly blend toward policy targets.
 * Diagnostics from ``deployment.robot.safety`` are computed and reported but never
   end a phase, never stop publication and never send damping on their own.
 * Only four things move the state machine: startup, a reference session being
@@ -16,6 +16,7 @@ Design boundaries that this module deliberately keeps:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass, field
 import json
 import math
@@ -28,12 +29,13 @@ import uuid
 
 import numpy as np
 
-from deployment.common.contract import (
-    ACTION_DIM, CONTROL_DT, build_goals, build_observation,
-    initialize_history, update_history,
-)
+from deployment.common.contract import ACTION_DIM, CONTROL_DT
 from deployment.robot.alignment import ReferenceAlignment
-from deployment.robot.lowcmd import CommandMailbox, LowCommandWriter
+from deployment.robot.features import (
+    build_current_goal, build_observation, initialize_history, update_history,
+)
+from deployment.robot.lowcmd import CommandMailbox, LowCommandWriter, WriterJoinTimeout
+from deployment.robot.lifecycle import defer_sigint
 from deployment.robot.lowstate import JOINT_COUNT
 from deployment.robot.safety import diagnose, summarize
 from deployment.streaming.live import LiveReferenceReceiver
@@ -47,14 +49,19 @@ PHASE_REENTRY = "REENTRY"
 PHASE_TRACKING = "TRACKING"
 PHASE_HOLD = "HOLD"
 PHASE_STOPPED = "STOPPED"
+PHASE_STANDING = "STANDING"
+PHASE_STAND_HOLD = "STAND_HOLD"
+PHASE_POLICY_BLEND = "POLICY_BLEND"
 
 PHASE_ORDER = (PHASE_WAITING, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING,
-               PHASE_HOLD, PHASE_STOPPED)
+               PHASE_HOLD, PHASE_STOPPED, PHASE_STANDING, PHASE_STAND_HOLD,
+               PHASE_POLICY_BLEND)
 
-_CONTROLLER_LOCK_EXPIRE = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] "
-    "then return redis.call('expire', KEYS[1], 3) else return 0 end"
-)
+_CONTROLLER_STATUS_WRITE = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('set', KEYS[2], ARGV[2], 'EX', 2)
+return 1
+"""
 _CONTROLLER_LOCK_RELEASE = (
     "if redis.call('get', KEYS[1]) == ARGV[1] "
     "then return redis.call('del', KEYS[1]) else return 0 end"
@@ -62,15 +69,17 @@ _CONTROLLER_LOCK_RELEASE = (
 
 
 class OperatorStopWatcher:
-    """Non-blocking terminal stop key; disabled when stdin is not a terminal."""
+    """Terminal q/stop and s/standing-confirm lines; no implicit confirmation."""
 
     def __init__(self, stream=None, enabled: bool | None = None) -> None:
         self.stream = sys.stdin if stream is None else stream
         self.enabled = (bool(getattr(self.stream, "isatty", lambda: False)())
                         if enabled is None else bool(enabled))
         self.presses = 0
+        self.standing_confirmation = False
 
     def poll(self) -> bool:
+        self.standing_confirmation = False
         if not self.enabled:
             return False
         try:
@@ -91,21 +100,49 @@ class OperatorStopWatcher:
         if line.strip().lower() == "q":
             self.presses += 1
             return True
+        self.standing_confirmation = line.strip().lower() == "s"
         return False
+
+
+def smooth_fraction(fraction: float) -> float:
+    """Quintic smoothstep: zero target velocity/acceleration at both ends."""
+    progress = max(0.0, min(1.0, float(fraction)))
+    return progress**3 * (10.0 + progress * (-15.0 + 6.0 * progress))
+
+
+def stop_writer_before_close(writer: LowCommandWriter) -> None:
+    """Retain DDS/state resources until outstanding writes have really ended.
+
+    A blocked SDK call cannot be cancelled safely by closing its publisher from
+    another thread. Repeated bounded joins keep that ownership explicit.
+    """
+    with defer_sigint():
+        while True:
+            try:
+                writer.stop()
+            except WriterJoinTimeout:
+                print("Writer still active; keeping publisher and state subscriber open. "
+                      "Use onsite hardware stop if needed; waiting for SDK write to return.",
+                      file=sys.stderr, flush=True)
+                continue
+            if not writer.is_joined:
+                raise RuntimeError("Writer stop returned without joining; refusing publisher close")
+            return
 
 
 class RobotAdapter:
     """One 50 Hz control tick over the receiver's rolling reference window.
 
     ``LiveReferenceReceiver`` drives this object instead of a MuJoCo simulation.
-    Three behaviours share the entry point:
+    Behaviours share the entry point:
 
     ``pose``   publish a stored joint target (before any session, or after a
                refused reentry) so the robot holds still.
-    ``ramp``   blend from the pose measured at session start toward the reference's
-               current first frame, so the reference cursor keeps advancing with
-               the operator instead of accumulating delay.
+    ``pose_ramp`` quintic transition between two frozen joint targets, without
+                  executing the learned policy.
     ``policy`` the closed loop: measured state plus the frozen/moving window.
+    ``policy_ramp`` the same inference with an explicit transition from the
+                    previous target to the policy output.
     """
 
     def __init__(self, policy, gains, snapshot_supplier, publish_target, *,
@@ -123,8 +160,11 @@ class RobotAdapter:
         self.mode = "pose"
         self.pose_target: np.ndarray | None = None
         self.ramp_origin: np.ndarray | None = None
+        self.ramp_target: np.ndarray | None = None
         self.ramp_started = 0.0
         self.ramp_seconds = 0.0
+        self.policy_blend_elapsed = 0.0
+        self._last_successful_policy_tick: float | None = None
         self.alignment: ReferenceAlignment | None = None
         self.alignment_offset_radians: float | None = None
         self.steps = 0
@@ -178,15 +218,57 @@ class RobotAdapter:
         self.ramp_seconds = max(0.0, float(seconds))
         self.ramp_started = self._monotonic()
         self.ramps += 1
-        self.mode = "ramp"
+        self.ramp_target = None
+        self.policy_blend_elapsed = 0.0
+        self._last_successful_policy_tick = None
+
+    def begin_policy_ramp(self, origin, seconds: float) -> None:
+        """Run feedback inference while blending toward its changing target."""
+        self.begin_ramp(origin, seconds)
+        self.previous_action = np.asarray(
+            (self.ramp_origin - self.gains.default_joint_position) / self.gains.action_scale,
+            dtype=np.float32,
+        )
+        self.mode = "policy_ramp"
+
+    def begin_pose_ramp(self, origin, target, seconds: float) -> None:
+        self.begin_ramp(origin, seconds)
+        self.ramp_target = np.array(target, dtype=np.float64, copy=True)
+        self.mode = "pose_ramp"
+
+    def prepare_standing(self, snapshot) -> None:
+        """Use sim2sim's default standing goal without resetting measured state."""
+        reference = np.zeros((self.policy.goal_frames + 1, 71), dtype=np.float32)
+        reference[:, 2] = 0.8
+        upright = np.array([1.0, 0.0, 0.0, 0.0])
+        standing_alignment = ReferenceAlignment(upright, snapshot.root_quaternion_wxyz)
+        reference[:, 3:7] = standing_alignment.align(upright)
+        reference[:, 7:36] = self.gains.standing_joint_position
+        # Standing uses the measured heading, but must not fix Pico's yaw offset.
+        self.window = reference
+        self.name = "standing"
+        self.history = None
+        self.previous_action[:] = 0.0
+        self._goal_cache = None
+        self._goal_key = None
+        self.begin_pose_ramp(snapshot.joint_position, self.gains.standing_joint_position,
+                             self.gains.preparation_seconds)
+
+    def begin_standing_policy(self) -> None:
+        """Explicitly leave the fixed-pose hold, resetting inference history."""
+        if self.mode != "pose" or self.last_target is None:
+            raise RuntimeError("Standing policy requires a completed fixed-pose preparation")
+        self.history = None
+        self.begin_policy_ramp(self.last_target, self.gains.policy_blend_seconds)
 
     @property
     def ramp_fraction(self) -> float:
-        if self.mode != "ramp":
+        if self.mode not in ("pose_ramp", "policy_ramp"):
             return 1.0
         if self.ramp_seconds <= 0:
             return 1.0
-        elapsed = self._monotonic() - self.ramp_started
+        elapsed = (self.policy_blend_elapsed if self.mode == "policy_ramp"
+                   else self._monotonic() - self.ramp_started)
         return max(0.0, min(1.0, elapsed / self.ramp_seconds))
 
     # -- tick --------------------------------------------------------------
@@ -196,28 +278,27 @@ class RobotAdapter:
                 return False
             self._publish(self.pose_target)
             return True
+        if self.mode == "pose_ramp":
+            return self._ramp_tick()
         if self.window is None:
             return False
-        if self.mode == "ramp":
-            return self._ramp_tick()
         return self._policy_tick()
 
     def _ramp_tick(self) -> bool:
-        if self.ramp_origin is None:
+        if self.ramp_origin is None or self.ramp_target is None:
             return False
         fraction = self.ramp_fraction
-        reference_target = self.reference_joint_position()
-        target = self.ramp_origin + fraction * (reference_target - self.ramp_origin)
+        target = self.ramp_origin + smooth_fraction(fraction) * (self.ramp_target - self.ramp_origin)
         self._publish(target)
         if fraction >= 1.0:
-            self.mode = "policy"
-            self.history = None
-            self.previous_action = np.zeros(ACTION_DIM, dtype=np.float32)
+            self.pose_target = self.ramp_target.copy()
+            self.mode = "pose"
         return True
 
     def _policy_tick(self) -> bool:
         snapshot = self.snapshot_supplier()
         if snapshot is None:
+            self._last_successful_policy_tick = None
             return False
         observation = build_observation(
             snapshot.joint_position, snapshot.joint_velocity,
@@ -236,20 +317,35 @@ class RobotAdapter:
             # Keep publishing the previous target; the phase does not change.
             self.discarded_ticks += 1
             self.inference_seconds = self._perf_counter() - started
+            self._last_successful_policy_tick = None
             return False
         self.inference_seconds = self._perf_counter() - started
         target = self.gains.default_joint_position + self.gains.action_scale * action
+        blending = self.mode == "policy_ramp"
+        if blending:
+            now = self._monotonic()
+            if self._last_successful_policy_tick is not None:
+                self.policy_blend_elapsed += max(0.0, now - self._last_successful_policy_tick)
+            self._last_successful_policy_tick = now
+            fraction = self.ramp_fraction
+            target = self.ramp_origin + smooth_fraction(fraction) * (target - self.ramp_origin)
+            if fraction >= 1.0:
+                self.mode = "policy"
         self.last_action = np.asarray(action, dtype=np.float32)
-        self.previous_action = self.last_action
+        # History must describe the target actually executed during a blend,
+        # not the unblended raw policy output.
+        self.previous_action = np.asarray(
+            (target - self.gains.default_joint_position) / self.gains.action_scale,
+            dtype=np.float32,
+        ) if blending else self.last_action.copy()
         self._publish(target)
         self.steps += 1
         return True
 
     def _goal(self) -> np.ndarray:
-        key = self.window[0]
+        key = self.window
         if self._goal_key is None or not np.array_equal(key, self._goal_key):
-            goals = build_goals(self.window, self.policy.goal_frames, hold_final_velocity=True)
-            self._goal_cache = np.asarray(goals[0], dtype=np.float32)
+            self._goal_cache = build_current_goal(self.window, self.policy.goal_frames)
             self._goal_key = key.copy()
         return self._goal_cache
 
@@ -322,13 +418,19 @@ class TeleopController:
         self.stop_requested = False
         self.stop_reason = ""
         self.started_at = monotonic()
-        self.last_lock_refresh = 0.0
         self.last_status_write = 0.0
         self.max_tick_seconds = 0.0
+        self.tick_durations: deque[float] = deque(maxlen=3000)
+        self.policy_times: deque[float] = deque(maxlen=200)
         self.control_times: list[float] = []
         self.ownership: dict = {}
         self._last_summary = 0.0
         self._last_phase = None
+        self.startup_started = False
+        self.input_ready = False
+        self.standing_confirmed = False
+        self._shutdown_complete = False
+        self._lock_acquired = False
 
     # -- operator ----------------------------------------------------------
     def request_stop(self, reason: str) -> None:
@@ -336,8 +438,22 @@ class TeleopController:
             self.stop_requested = True
             self.stop_reason = reason
 
+    def confirm_standing(self) -> bool:
+        """A fresh local operator command, never Pico A or elapsed time."""
+        if (self.stop_requested or self.phase != PHASE_STAND_HOLD
+                or self.standing_confirmed):
+            print("Standing confirmation ignored: wait for STAND_HOLD and issue s again",
+                  flush=True)
+            return False
+        self.adapter.begin_standing_policy()
+        self.standing_confirmed = True
+        self.phase = PHASE_POLICY_BLEND
+        print("POLICY_BLEND: operator confirmed support; blending from fixed standing target",
+              flush=True)
+        return True
+
     # -- sessions ----------------------------------------------------------
-    def on_new_session(self) -> None:
+    def on_new_session(self, previous_window=None, previous_name="standing") -> None:
         self.sessions_seen = self.receiver.session_count
         window = self.adapter.window
         snapshot = self.monitor.snapshot()
@@ -345,40 +461,50 @@ class TeleopController:
             return
         error = np.abs(self.adapter.reference_joint_position() - snapshot.joint_position)
         exceeded = np.flatnonzero(error > self.gains.maximum_start_position_error)
-        if exceeded.size:
+        if self.sessions_seen > 1 and exceeded.size:
             self.rejection = SessionRejection(
                 session_id=str(self.receiver.session_id),
                 joints={f"{int(index)}": float(error[index]) for index in exceeded},
                 limit=float(self.gains.maximum_start_position_error),
             )
-            self.adapter.hold_pose(snapshot.joint_position)
+            self.receiver.stop("reentry start pose differs from measured pose")
+            if previous_window is not None:
+                self.adapter.accept_reference(previous_window, previous_name, reset=True)
+                self.adapter.mode = "policy"
+            else:
+                self.adapter.hold_pose(snapshot.joint_position)
             print(
                 "Reentry refused: reference start pose differs from the measured pose at "
                 f"joints {sorted(int(index) for index in exceeded)} "
-                f"(limit {self.gains.maximum_start_position_error:.2f} rad); holding still",
+                f"(limit {self.gains.maximum_start_position_error:.2f} rad); keeping previous reference",
                 flush=True,
             )
             return
         self.rejection = None
         seconds = (self.gains.preparation_seconds if self.sessions_seen <= 1
                    else self.gains.reentry_seconds)
-        self.adapter.begin_ramp(snapshot.joint_position, seconds)
+        origin = (snapshot.joint_position if self.adapter.last_target is None
+                  else self.adapter.last_target)
+        self.adapter.begin_policy_ramp(origin, seconds)
         label = "PREPARING" if self.sessions_seen <= 1 else "REENTRY"
         print(f"{label}: ramping to the reference start pose over {seconds:.2f} s", flush=True)
 
     def derive_phase(self) -> str:
         if self.stop_requested:
             return PHASE_STOPPED
+        if not self.input_ready:
+            if self.adapter.mode == "pose_ramp" or not self.startup_started:
+                return PHASE_PREPARING
+            return PHASE_POLICY_BLEND if self.standing_confirmed else PHASE_STAND_HOLD
         if self.rejection is not None:
             return PHASE_HOLD
         if self.sessions_seen == 0:
-            # Nothing has been received yet, so nothing is being held either.
-            return PHASE_WAITING
+            return PHASE_STANDING
         # Without an advancing reference there is nothing to ramp toward or track,
         # so the honest label is HOLD even mid-ramp.
         if self.receiver.state not in ("playing", "buffering", "holding"):
             return PHASE_HOLD
-        if self.adapter.mode == "ramp":
+        if self.adapter.mode == "policy_ramp":
             return PHASE_PREPARING if self.sessions_seen <= 1 else PHASE_REENTRY
         if self.adapter.mode == "policy":
             return PHASE_TRACKING
@@ -386,52 +512,75 @@ class TeleopController:
 
     # -- loop --------------------------------------------------------------
     def step(self) -> None:
-        """One 20 ms control tick, including lease and heartbeat upkeep.
+        """One 20 ms control tick, including owner-checked status publication.
 
         The status write lives here rather than in ``run`` so no caller can
         advance the controller without telling the producer it is alive.
         """
         now = self._monotonic()
         wall = self._wall_clock()
-        payload = self._read_payload()
-        self.receiver.ingest(payload, self.adapter, wall_time=wall)
-        if self.receiver.session_count != self.sessions_seen:
-            self.on_new_session()
-        if self.receiver.state in ("playing", "holding", "buffering"):
-            if self.receiver.tick(self.adapter, wall_time=wall, monotonic_time=now):
-                self.control_times.append(now)
-                del self.control_times[:-200]
-        elif self.adapter.window is not None:
-            # HOLD: same frozen window, same 50 Hz closed loop, same 500 Hz writer.
+        policy_steps_before = self.adapter.steps
+        if not self.startup_started:
+            snapshot = self.monitor.snapshot()
+            if snapshot is None:
+                raise RuntimeError("Standing preparation requires measured state")
+            self.adapter.prepare_standing(snapshot)
+            self.startup_started = True
+        if not self.input_ready:
             self.adapter.advance()
+            self.input_ready = (self.standing_confirmed and self.adapter.mode == "policy"
+                                and self.adapter.steps > 0)
+        else:
+            previous_window = self.adapter.window
+            previous_name = self.adapter.name
+            self.receiver.ingest(self._read_payload(), self.adapter, wall_time=wall)
+            if self.receiver.session_count != self.sessions_seen:
+                self.on_new_session(previous_window, previous_name)
+            if self.receiver.state in ("playing", "holding", "buffering"):
+                if self.receiver.tick(self.adapter, wall_time=wall, monotonic_time=now):
+                    self.control_times.append(now)
+                    del self.control_times[:-200]
+            elif self.adapter.window is not None:
+                # Standing/HOLD continue feedback inference without Pico traffic.
+                self.adapter.advance()
+        if self.adapter.steps > policy_steps_before:
+            self.policy_times.append(self._monotonic())
         self.phase = self.derive_phase()
         self._record_tick()
-        self._maintain_lock(now)
         self._publish_status(now)
 
     def run(self) -> int:
-        self._acquire_lock()
-        if self.mode == "teleop" and self.writer is not None:
-            self.writer.start()
-        print(f"MODE {self.mode} channel={self.channel} phase={self.phase}", flush=True)
-        print("Operator stop: q then Enter, or Ctrl-C. Pico right A pauses into HOLD.",
-              flush=True)
-        deadline = self._monotonic()
-        watcher = OperatorStopWatcher()
         try:
+            self._acquire_lock()
+            if self.mode == "teleop" and self.writer is not None:
+                self.writer.start()
+            self.phase = PHASE_PREPARING
+            print(f"MODE {self.mode} channel={self.channel} phase={self.phase}", flush=True)
+            print("Fixed standing target first; at STAND_HOLD verify support and measured pose, "
+                  "then type s + Enter for policy handover. Pico stays disabled until STANDING.",
+                  flush=True)
+            print("Operator stop: q then Enter, or Ctrl-C. Pico A is not a hardware emergency stop.",
+                  flush=True)
+            deadline = self._monotonic()
+            watcher = OperatorStopWatcher()
             while not self.stop_requested:
                 if watcher.poll():
                     self.request_stop("operator pressed q")
                     break
+                if watcher.standing_confirmation:
+                    self.confirm_standing()
                 tick_started = self._monotonic()
+                if self.writer is not None and self.writer.error is not None:
+                    raise RuntimeError(f"Motor writer failed: {self.writer.error}")
                 self.step()
                 self._log_progress(tick_started)
-                if self.seconds is not None and self.receiver.control_steps > 0:
+                elapsed = self._monotonic() - tick_started
+                self.max_tick_seconds = max(self.max_tick_seconds, elapsed)
+                self.tick_durations.append(elapsed)
+                if self.seconds is not None:
                     if tick_started - self.started_at >= self.seconds:
                         self.request_stop("--seconds elapsed")
                         break
-                elapsed = self._monotonic() - tick_started
-                self.max_tick_seconds = max(self.max_tick_seconds, elapsed)
                 self.phase = self.derive_phase()
                 if self.phase != self._last_phase:
                     print(f"PHASE {self.phase}"
@@ -444,24 +593,37 @@ class TeleopController:
                     deadline = self._monotonic()
         except KeyboardInterrupt:
             self.request_stop("operator interrupted")
+        except Exception as error:
+            self.request_stop(f"controller error: {type(error).__name__}: {error}")
+            raise
         finally:
             self.shutdown()
+        if self.writer is not None and self.writer.error is not None:
+            raise RuntimeError(f"Motor writer shutdown failed: {self.writer.error}")
         return 0
 
     def shutdown(self) -> None:
-        self.phase = PHASE_STOPPED
-        print(f"STOPPING: {self.stop_reason or 'requested'}", flush=True)
-        try:
+        if self._shutdown_complete:
+            return
+        with defer_sigint():
+            self.phase = PHASE_STOPPED
+            print(f"STOPPING: {self.stop_reason or 'requested'}", flush=True)
             if self.writer is not None:
-                self.writer.stop()
-        finally:
+                stop_writer_before_close(self.writer)
+                if self.writer.error:
+                    print(f"Writer shutdown report: {self.writer.error}", file=sys.stderr, flush=True)
             try:
                 if self.publisher is not None:
                     self.publisher.Close()
-            except Exception:  # noqa: BLE001 - publisher teardown must not mask the exit
-                pass
-            self._release_lock()
-            self._write_metrics()
+            except Exception as error:  # noqa: BLE001 - retain evidence without losing metrics
+                print(f"Publisher close failed: {error}", file=sys.stderr, flush=True)
+            finally:
+                self.publisher = None
+                if self._lock_acquired:
+                    self._release_lock()
+                    self._lock_acquired = False
+                self._shutdown_complete = True
+                self._write_metrics()
 
     # -- transport ---------------------------------------------------------
     def _read_payload(self) -> bytes | None:
@@ -472,29 +634,22 @@ class TeleopController:
 
     def _acquire_lock(self) -> None:
         try:
-            acquired = self.client.set(self.controller_lock, self.controller_id, nx=True, ex=3)
+            acquired = self.client.set(self.controller_lock, self.controller_id, nx=True)
         except Exception as error:  # noqa: BLE001
             raise RuntimeError(f"Redis unavailable: {type(error).__name__}") from error
         if not acquired:
             raise RuntimeError(
                 "Another controller owns this channel; use a different --channel"
             )
-        self.last_lock_refresh = self._monotonic()
-
-    def _maintain_lock(self, now: float) -> None:
-        if now - self.last_lock_refresh < 1.0:
-            return
-        self.last_lock_refresh = now
-        if not self.client.eval(_CONTROLLER_LOCK_EXPIRE, 1, self.controller_lock,
-                                self.controller_id):
-            raise RuntimeError("Controller channel ownership lost")
+        self._lock_acquired = True
 
     def _release_lock(self) -> None:
         try:
             self.client.eval(_CONTROLLER_LOCK_RELEASE, 1, self.controller_lock,
                              self.controller_id)
-        except Exception:  # noqa: BLE001 - the lease expires on its own
-            pass
+        except Exception as error:  # noqa: BLE001 - keep cleanup failure visible
+            print(f"Controller lock release failed: {error}; check ownership before manual cleanup",
+                  file=sys.stderr, flush=True)
 
     def _publish_status(self, now: float) -> None:
         if now - self.last_status_write < self.status_period:
@@ -510,16 +665,45 @@ class TeleopController:
             control_mode=self.mode,
             control_frequency_hz=frequency,
             max_tick_seconds=self.max_tick_seconds,
+            policy_frequency_hz=self.policy_frequency_hz(),
             rejected_reentry=None if self.rejection is None else self.rejection.describe(),
             adapter=self.adapter.describe(),
             owner=self.ownership,
+            input_ready=self.input_ready,
+            startup=self.startup_status(),
         )
         try:
-            self.client.set(status_key(self.channel), json.dumps(status), ex=2)
+            owned = self.client.eval(_CONTROLLER_STATUS_WRITE, 2,
+                                     self.controller_lock, status_key(self.channel),
+                                     self.controller_id, json.dumps(status))
         except Exception:  # noqa: BLE001 - the producer notices the missing heartbeat
-            pass
+            return
+        if not owned:
+            raise RuntimeError("Controller channel ownership lost")
 
     # -- diagnostics -------------------------------------------------------
+    def startup_status(self) -> dict:
+        snapshot = self.monitor.snapshot()
+        position_error = (None if snapshot is None else float(np.max(np.abs(
+            snapshot.joint_position - self.gains.standing_joint_position))))
+        maximum_velocity = (None if snapshot is None
+                            else float(np.max(np.abs(snapshot.joint_velocity))))
+        return {
+            "phase": self.phase, "operator_confirmed": self.standing_confirmed,
+            "policy_ready": self.input_ready,
+            "awaiting_confirmation": self.phase == PHASE_STAND_HOLD,
+            "confirmation_command": "s + Enter in controller terminal",
+            "standing_max_joint_error_radians": position_error,
+            "measured_max_velocity_radians_per_second": maximum_velocity,
+            "criterion": "fixed pose completed; local operator confirmation; finite policy handover completed; not balance verification",
+        }
+
+    def policy_frequency_hz(self) -> float:
+        if len(self.policy_times) < 2:
+            return 0.0
+        return (len(self.policy_times) - 1) / max(
+            1e-6, self.policy_times[-1] - self.policy_times[0])
+
     def diagnostics(self):
         snapshot = self.monitor.snapshot()
         if snapshot is None:
@@ -583,10 +767,22 @@ class TeleopController:
             "discarded_ticks": self.adapter.discarded_ticks,
             "alignment_offset_radians": self.adapter.alignment_offset_radians,
             "max_tick_seconds": self.max_tick_seconds,
+            "policy_frequency_hz": self.policy_frequency_hz(),
+            "tick_timing": (None if not self.tick_durations else {
+                "samples": len(self.tick_durations),
+                "median_seconds": float(np.median(self.tick_durations)),
+                "p95_seconds": float(np.percentile(self.tick_durations, 95)),
+                "max_seconds": max(self.tick_durations),
+                "over_20ms": sum(duration > CONTROL_DT for duration in self.tick_durations),
+            }),
             "reference_status": self.receiver.status(paused=False),
             "writer": None if self.writer is None else self.writer.statistics(),
             "owner": self.ownership,
             "gains": self.gains.describe(),
+            "input_ready": self.input_ready,
+            "startup": self.startup_status(),
+            "reference_time_limits": False,
+            "owner_lock_ttl_seconds": None,
             "state_counters": self.monitor.counters(),
             "diagnostics": None if diagnostics is None else diagnostics.to_dict(),
         }
@@ -746,14 +942,62 @@ def build_publish_target(mode: str, mailbox: CommandMailbox):
     raise ValueError("mode must be 'shadow' or 'teleop'")
 
 
+def warmup_standing_policy(policy, gains, snapshot, *, steps: int = 10) -> dict:
+    """Discard complete observation/goal/inference ticks before any ownership.
+
+    ORT-only preflight does not warm the torch rotation/history kernels. Keep
+    their lazy initialization outside the controller lease and motor writer.
+    """
+    adapter = RobotAdapter(policy, gains, lambda: snapshot, _discard_target)
+    adapter.prepare_standing(snapshot)
+    adapter.mode = "policy"  # Discarded inference only, never the fixed-pose command path.
+    durations = []
+    for _ in range(steps):
+        started_at = time.perf_counter()
+        if not adapter.advance():
+            raise RuntimeError("Standing policy warmup did not produce finite output")
+        durations.append(time.perf_counter() - started_at)
+    return {"steps": steps, "max_tick_seconds": max(durations),
+            "last_tick_seconds": durations[-1], "published": False}
+
+
+def cleanup_runtime(*, controller, writer, publisher, monitor, client,
+                    recorder=None, record_path=None) -> None:
+    """Tear down in dependency order, also covering partially built runtimes."""
+    with defer_sigint():
+        try:
+            if controller is not None:
+                controller.shutdown()
+            else:
+                if writer is not None:
+                    stop_writer_before_close(writer)
+                if publisher is not None:
+                    publisher.Close()
+        finally:
+            # Never destroy feedback while a writer might still need it for
+            # a pending write or its damping phase.
+            if writer is None or writer.is_joined:
+                try:
+                    if monitor is not None:
+                        monitor.close()
+                finally:
+                    try:
+                        if client is not None:
+                            client.close()
+                    finally:
+                        if recorder is not None and record_path is not None:
+                            recorder.save(record_path)
+                            print(f"Recording written to {record_path}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("shadow", "teleop"), default="shadow",
                         help="shadow computes everything but publishes nothing; "
                              "teleop takes control ownership and drives the motors")
-    parser.add_argument("--interface", required=True, help="Explicit robot network interface, e.g. eth1")
-    parser.add_argument("--domain", required=True, type=int, help="Verified DDS domain")
-    parser.add_argument("--policy", required=True, type=Path, help="Exported ONNX policy")
+    parser.add_argument("--interface", help="Explicit robot network interface, e.g. eth1")
+    parser.add_argument("--domain", type=int, help="Verified DDS domain")
+    parser.add_argument("--policy", type=Path, help="Exported ONNX policy")
     parser.add_argument("--mjcf", type=Path, default=DEFAULT_MJCF)
     parser.add_argument("--gains", type=Path, help="JSON gains/diagnostic-threshold profile")
     parser.add_argument("--channel", default="supermimic:pico")
@@ -761,24 +1005,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--redis-port", type=int, default=6379)
     parser.add_argument("--redis-db", type=int, default=0)
     parser.add_argument("--allow-remote-redis", action="store_true")
-    parser.add_argument("--reference-timeout", type=_positive, default=0.5)
-    parser.add_argument("--hold-timeout", type=_positive, default=0.12)
-    parser.add_argument("--max-reference-delay", type=_positive, default=1.0)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--seconds", type=_positive)
     parser.add_argument("--record", type=Path)
     parser.add_argument("--metrics", type=Path)
+    parser.add_argument("--check", action="store_true",
+                        help="Offline readiness report; opens no DDS and no Redis")
+    parser.add_argument("--check-no-render", action="store_true",
+                        help="With --check, skip the offscreen render probe")
     arguments = parser.parse_args(argv)
 
+    if arguments.check:
+        # Read-only self test: no DDS participant, no Redis client, no publisher,
+        # and no control-ownership request.
+        from deployment.robot.preflight import format_report, run_preflight
+
+        checks = run_preflight(mjcf=arguments.mjcf, policy=arguments.policy,
+                               gains=arguments.gains,
+                               render=not arguments.check_no_render)
+        print(format_report(checks), flush=True)
+        return 0 if all(check.status != "fail" for check in checks) else 1
     output_paths = [path for path in (arguments.record, arguments.metrics) if path is not None]
     for path in output_paths:
         if os.path.lexists(path) or not path.parent.is_dir():
             parser.error(f"Output must not exist and its parent must exist: {path}")
     if len(set(output_paths)) != len(output_paths):
         parser.error("--record and --metrics must use different paths")
+    if not arguments.interface or arguments.domain is None or arguments.policy is None:
+        parser.error("--interface, --domain and --policy are required unless --check is used")
     if os.environ.get("CYCLONEDDS_URI"):
         parser.error("Unset CYCLONEDDS_URI; explicit interface/domain binding must not be overridden")
 
+    monitor = client = publisher = writer = controller = recorder = None
     try:
         from deployment.robot.gains import ControllerGains
         from deployment.robot.lowstate import LowStateMonitor, crc_backend
@@ -802,6 +1060,9 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
         snapshot = wait_for_state(monitor)
         monitor_supplier = monitor.snapshot
+        warmup = warmup_standing_policy(policy, gains, snapshot)
+        print(f"Discarded standing-policy warmup: {warmup}", flush=True)
+        snapshot = wait_for_state(monitor)
 
         mailbox = CommandMailbox()
         if arguments.mode == "teleop":
@@ -819,6 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
         publish_target = build_publish_target(arguments.mode, mailbox)
 
         adapter = RobotAdapter(policy, gains, monitor_supplier, publish_target)
+        snapshot = wait_for_state(monitor)
         adapter.hold_pose(snapshot.joint_position)
 
         writer = None
@@ -826,12 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
             writer = LowCommandWriter(publisher.Write, gains, mailbox=mailbox,
                                       snapshot_supplier=monitor_supplier)
 
-        receiver = LiveReferenceReceiver(
-            uuid.uuid4().hex, policy.goal_frames,
-            source_timeout=arguments.reference_timeout,
-            hold_timeout=arguments.hold_timeout,
-            max_delay=arguments.max_reference_delay,
-        )
+        receiver = LiveReferenceReceiver(uuid.uuid4().hex, policy.goal_frames)
         client = connect_redis(arguments.redis_host, arguments.redis_port,
                                arguments.redis_db,
                                allow_remote=arguments.allow_remote_redis)
@@ -848,18 +1105,15 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
         print(f"channel {arguments.channel} redis {arguments.redis_host}:{arguments.redis_port}",
               flush=True)
-        try:
-            controller.run()
-        finally:
-            if recorder is not None and arguments.record is not None:
-                recorder.save(arguments.record)
-                print(f"Recording written to {arguments.record}", flush=True)
-            monitor.close()
-            client.close()
+        controller.run()
         return 0
     except (ValueError, RuntimeError, OSError, ImportError, TimeoutError) as error:
         print(f"teleop_g1 failed: {error}", file=sys.stderr)
         return 1
+    finally:
+        cleanup_runtime(controller=controller, writer=writer, publisher=publisher,
+                        monitor=monitor, client=client, recorder=recorder,
+                        record_path=arguments.record)
 
 
 if __name__ == "__main__":

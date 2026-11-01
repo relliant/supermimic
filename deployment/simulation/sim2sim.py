@@ -26,6 +26,7 @@ from deployment.common.contract import (
     robot_parameters, sha256_file, update_history,
 )
 from deployment.simulation.dds_bridge import PHYSICS_DT, SimulationBundle, build_model, reset_from_reference
+from deployment.simulation.hand_visuals import VISUAL_HAND_CHOICES, resolve_cli_choice
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -95,7 +96,8 @@ class MotionClip:
 class PolicySimulation:
     """Reference-clocked 50 Hz controller with effort-limited PD at 500 Hz."""
 
-    def __init__(self, policy: OnnxPolicy, mjcf: Path, clip: MotionClip | None = None):
+    def __init__(self, policy: OnnxPolicy, mjcf: Path, clip: MotionClip | None = None,
+                 hand_visuals: Path | None = None):
         import mujoco
 
         self.policy = policy
@@ -114,7 +116,8 @@ class PolicySimulation:
             joint_names=tuple(parameters.pop("joint_names")),
             **{name: np.asarray(values, dtype=np.float64) for name, values in parameters.items()},
         )
-        self.model, self.data, self.mapping = build_model(mjcf, self.physics, preserve_visual_only=True)
+        self.model, self.data, self.mapping = build_model(
+            mjcf, self.physics, preserve_visual_only=True, hand_visuals=hand_visuals)
         self.model.vis.headlight.ambient[:] = [0.5, 0.5, 0.5]
         self.model.vis.headlight.diffuse[:] = [0.7, 0.7, 0.7]
         ground_id = self.model.geom("supermimic_bridge_ground").id
@@ -334,6 +337,10 @@ def validate_output(path: Path | None) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", required=True, type=Path)
+    parser.add_argument("--stand-diagnostic", choices=("direct-policy", "robot-startup"),
+                        help="Transport-free closed-loop standing diagnostic")
+    parser.add_argument("--gains-profile", type=Path,
+                        default=REPOSITORY / "deployment/config/g1_gains.json")
     motions = parser.add_mutually_exclusive_group()
     motions.add_argument("--motion", type=Path, help="A single LAFAN1 G1 CSV")
     motions.add_argument("--motion-dir", type=Path, help="CSV library; [ / ] switch clips and reset")
@@ -353,11 +360,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="Freeze live simulation if one tick/render operation exceeds this wall-time budget")
     parser.add_argument("--clip", help="Initial clip stem when using --motion-dir")
     parser.add_argument("--mjcf", type=Path, default=REPOSITORY / "data/g1_description/g1_29dof.xml")
+    parser.add_argument("--visual-hands", choices=list(VISUAL_HAND_CHOICES), default="revo2",
+                        help="Hand geometry to draw: the Revo2 hands (visual only, physics "
+                             "unchanged) or none for the stock rubber hands")
     parser.add_argument("--src-fps", type=float, default=30.0)
     parser.add_argument("--hold-final-velocity", action="store_true",
                         help="Legacy clip-tail goals for checkpoints trained before the stationary-tail fix (Job 74284)")
-    parser.add_argument("--headless", action="store_true", help="No window; run until clip end or --seconds")
-    parser.add_argument("--seconds", type=float, help="Total simulated seconds across resets/clips")
+    parser.add_argument("--headless", action="store_true",
+                        help="No window; run until clip end or --seconds (required by standing diagnostics)")
+    parser.add_argument("--seconds", type=float,
+                        help="Playback total; for standing diagnostics, post-blend standing duration")
     parser.add_argument("--loop", action="store_true", help="Explicitly reset full state at clip end")
     parser.add_argument("--paused", action="store_true", help="Start viewer paused")
     parser.add_argument("--no-ghost", action="store_true")
@@ -368,6 +380,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--video", type=Path, help="Save MP4 (ffmpeg required); also works headless")
     parser.add_argument("--fps", type=int, default=25, help="Video FPS, must divide 50")
     arguments = parser.parse_args(argv)
+    if arguments.stand_diagnostic:
+        incompatible = (arguments.motion or arguments.motion_dir or arguments.listen or arguments.video
+                        or arguments.loop or arguments.paused or arguments.no_ghost
+                        or arguments.global_reference or arguments.hold_final_velocity
+                        or arguments.no_realtime)
+        if not arguments.headless:
+            parser.error("--stand-diagnostic currently requires --headless")
+        if arguments.seconds is None:
+            parser.error("--stand-diagnostic requires --seconds (post-blend duration)")
+        if incompatible:
+            parser.error("--stand-diagnostic does not support motion/stream, GUI/video, loop, pause, ghost, tail, or pacing flags")
     if arguments.seconds is not None and (not math.isfinite(arguments.seconds) or arguments.seconds < CONTROL_DT):
         parser.error("--seconds must be finite and at least 0.02")
     if arguments.headless and (arguments.paused or (arguments.loop and arguments.seconds is None)):
@@ -376,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--fps must be a positive divisor of 50")
     if arguments.clip and not arguments.motion_dir:
         parser.error("--clip requires --motion-dir")
-    streaming = arguments.listen or not (arguments.motion or arguments.motion_dir)
+    streaming = not arguments.stand_diagnostic and (arguments.listen or not (arguments.motion or arguments.motion_dir))
     if streaming and (arguments.loop or arguments.no_realtime or arguments.hold_final_velocity):
         parser.error("streaming uses real-time pacing; loop/tail conventions belong to the sender")
     if not math.isfinite(arguments.reference_timeout) or arguments.reference_timeout <= 0:
@@ -394,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Recording, metrics and video must use different output paths")
         clip_paths = ([arguments.motion] if arguments.motion else sorted(arguments.motion_dir.glob("*.csv"))
                       if arguments.motion_dir else [])
-        if not clip_paths and not streaming:
+        if not clip_paths and not streaming and not arguments.stand_diagnostic:
             raise ValueError("No motion CSVs found")
         clip_index = 0
         if arguments.clip:
@@ -405,10 +428,21 @@ def main(argv: list[str] | None = None) -> int:
 
         torch.set_num_threads(1)
         policy = OnnxPolicy(arguments.policy)
-        clip = (MotionClip.load(clip_paths[clip_index], policy.goal_frames, arguments.src_fps, arguments.hold_final_velocity)
-                if not streaming else None)
-        simulation = PolicySimulation(policy, arguments.mjcf, clip)
+        clip = (MotionClip.load(clip_paths[clip_index], policy.goal_frames, arguments.src_fps,
+                                arguments.hold_final_velocity)
+                if not streaming and not arguments.stand_diagnostic else None)
+        simulation = PolicySimulation(policy, arguments.mjcf, clip,
+                                      hand_visuals=resolve_cli_choice(arguments.visual_hands))
         print(f"ONNX CPU | H={policy.history_length} K={policy.goal_frames} | {simulation.clip.name}", flush=True)
+        if arguments.stand_diagnostic:
+            from deployment.robot.gains import ControllerGains
+            from deployment.simulation.standing import run_standing_diagnostic
+
+            gains = ControllerGains.load(arguments.mjcf, arguments.gains_profile,
+                                         policy_path=arguments.policy)
+            run_standing_diagnostic(simulation, gains, arguments.stand_diagnostic,
+                                    arguments.seconds, arguments.record, arguments.metrics)
+            return 0
         if streaming:
             print("Space: pause | R: stop reference session | G: ghost | F: follow | Esc: close", flush=True)
         else:

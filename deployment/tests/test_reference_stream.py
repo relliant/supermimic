@@ -122,15 +122,26 @@ def test_windows_keep_endpoint_velocity_only_for_recorded_rows(reference):
     np.testing.assert_array_equal(reference, original)
 
 
-def test_redis_host_rejected_before_import_unless_explicitly_allowed(monkeypatch):
-    import sys
-
+def test_redis_host_rejected_before_import_unless_explicitly_allowed():
     with pytest.raises(ValueError, match="local Redis"):
         reference_stream.connect_redis("remote.example")
     with pytest.raises(ValueError, match="local Redis"):
         reference_stream.connect_redis("192.168.103.74", 6379, 0)
     with pytest.raises(ValueError, match="allow_remote"):
         reference_stream.connect_redis("127.0.0.1", allow_remote="yes")
+
+
+@pytest.mark.parametrize("host,allow_remote,expected_timeout", [
+    ("192.168.103.74", True, None),
+    ("remote.example", True, None),
+    ("127.0.0.1", False, 0.1),
+    ("localhost", False, 0.1),
+    ("::1", False, 0.1),
+    ("127.0.0.1", True, 0.1),
+])
+def test_redis_socket_timeouts_follow_host_location(monkeypatch, host, allow_remote,
+                                                 expected_timeout):
+    import sys
 
     # The onboard relay is reachable only through the explicit opt-in. A stub
     # module keeps this a pure unit test of the guard and the forwarded host.
@@ -145,9 +156,11 @@ def test_redis_host_rejected_before_import_unless_explicitly_allowed(monkeypatch
     monkeypatch.setitem(sys.modules, "redis.backoff", SimpleNamespace(NoBackoff=lambda: None))
     monkeypatch.setitem(sys.modules, "redis.retry",
                         SimpleNamespace(Retry=lambda *args, **kwargs: None))
-    reference_stream.connect_redis("192.168.103.74", 6379, 0, allow_remote=True)
-    assert calls["host"] == "192.168.103.74"
-    assert calls["socket_connect_timeout"] == 0.1
+    reference_stream.connect_redis(host, 6379, 0, allow_remote=allow_remote)
+    assert calls["host"] == host
+    assert calls["socket_timeout"] == expected_timeout
+    assert calls["socket_connect_timeout"] == expected_timeout
+    assert calls["protocol"] == 2  # Redis 5 on the Orin does not implement HELLO.
 
 
 class FakeClock:

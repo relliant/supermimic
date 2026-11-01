@@ -26,6 +26,12 @@ The GUI needs a working desktop OpenGL display. Video additionally needs ffmpeg.
 The robot assets must already exist at `data/g1_description/g1_29dof.xml` and
 motions at `data/lafan1_g1/*.csv`. Nothing is downloaded during simulation.
 
+`--visual-hands revo2` (the default) draws the BrainCo Revo2 hands instead of the
+molded rubber hands. They are added as visual-only geometry, so mass, DOF, joint
+order and contacts are unchanged and a policy bundle needs no modification; pass
+`--visual-hands none` to draw the stock hands again. See
+[REVO2_HANDS.md](REVO2_HANDS.md) for the asset and how to regenerate it.
+
 ## 1. Export only the policy
 
 ```bash
@@ -67,8 +73,11 @@ hosts only; future Pico network reception belongs in a separate local adapter.
 ```
 
 The window initially displays a frozen neutral robot and `WAITING`. It does not
-step physics or infer actions without a valid reference. `--listen` is an
-optional explicit spelling of this default mode.
+continuously step physics or infer actions without a valid reference. Live mode
+performs one discarded warm-up step and resets before waiting; that is not a
+standing rollout. **A stationary robot in `WAITING` is not evidence that the
+policy can balance or stand in place.** `--listen` is an optional explicit
+spelling of this default mode.
 
 **Terminal 2: send a motion, after the model is ready:**
 
@@ -205,6 +214,84 @@ JSON contains per-segment joint/root RMSE, minimum root height, torque-clipping
 counts, inference p95, policy/motion/MJCF hashes, and timing/modeling assumptions.
 It deliberately reports `success_evaluated=false`; no-crash or a short attractive
 video is not a full 40-clip evaluation or a safe-to-deploy claim.
+
+## Pure-simulation standing diagnostic
+
+Use this separate, headless mode to test actual standing feedback, rather than
+judging the frozen `WAITING` display. It runs locally without Redis, DDS, SDK2,
+Pico, or motor publishers. It does not connect to a robot or modify the ONNX.
+
+Run both cases with the same policy, MJCF and gains profile, using new output
+names on every run:
+
+```bash
+mkdir -p .cache/deployment/standing
+
+.venv/bin/python -m deployment.sim2sim \
+  --policy checkpoints/1026_baseline_lafan/ckpt_020000.onnx \
+  --stand-diagnostic direct-policy --headless --seconds 20 \
+  --gains-profile deployment/config/g1_gains.json \
+  --record .cache/deployment/standing/direct.npz \
+  --metrics .cache/deployment/standing/direct.json
+
+.venv/bin/python -m deployment.sim2sim \
+  --policy checkpoints/1026_baseline_lafan/ckpt_020000.onnx \
+  --stand-diagnostic robot-startup --headless --seconds 20 \
+  --gains-profile deployment/config/g1_gains.json \
+  --record .cache/deployment/standing/startup.npz \
+  --metrics .cache/deployment/standing/startup.json
+```
+
+- `direct-policy` starts learned closed-loop control immediately with the static
+  standing reference. It is a diagnostic baseline, not a hardware startup option.
+- `robot-startup` reuses the robot adapter's fixed-pose preparation and policy
+  blending, then keeps the standing policy running without a Pico session.
+  Confirmation is automatic **only in this explicitly selected simulation mode**.
+- `--seconds` is required and specifies the post-blend standing duration in this
+  mode; preparation and blend time are additional. Physics advances during all
+  stages, including fixed-pose preparation. There is no state reset at handover.
+- `--headless` is required. GUI/video, motion playback, stream/listen, pause/loop
+  and playback-only options are not supported in this diagnostic. It runs as
+  fast as computation permits, without a real-time deadline claim.
+- Existing outputs are refused, output parents must exist, and paths must be
+  distinct. Diagnostic NPZ recordings are bounded startup traces, not the normal
+  motion-playback NPZ schema; check the JSON recording/truncation information.
+
+Inspect phase-separated displacement, tilt, root height, foot movement/contact
+and torque-saturation metrics, together with actual physics and inference counts.
+No external support or suspension is modeled, including during fixed-pose
+preparation. A fall during that stage must not be attributed to the later policy
+handover: such a run is not equivalent to an operator supporting a real robot
+until `s`. Foot movement includes legitimate balancing motions and is not by
+itself proof of a commanded step or contact slip.
+
+The diagnostic reports `success_evaluated=false`: completing a rollout is **not**
+a standing pass. If both cases drift or fall, the static reference/checkpoint has
+not demonstrated standing in this model. If only startup fails, compare the
+preparation state and blend history before changing the controller. If both are
+stable, hardware IMU, contact, timing and actuator differences still require
+separate validation; simulation success does not establish hardware safety.
+
+### Local standing comparison (2026-11-01)
+
+Using `ckpt_020000.onnx` (SHA256
+`6e50c20f94829364416a60be423a363886c6e06d9e8ab32582fe402322e9a05e`),
+the repository G1 MJCF and the default gains profile:
+
+| Case / phase | Policy ticks | Max horizontal drift | Max tilt | Minimum root height |
+| --- | ---: | ---: | ---: | ---: |
+| Direct policy, 20 s | 1000 | 0.0381 m | 0.01283 rad | 0.7531 m |
+| Unsupported startup, preparation | 0 | 0.9260 m | 1.8570 rad | 0.0735 m |
+
+The direct run advanced 10,000 physics steps with no torque saturation. Both
+feet had ground contact in 997 of the 1000 post-step samples. This is one short
+standing diagnostic, not proof of position regulation or hardware stability.
+
+The startup run fell **before any policy inference**, while fixed PD alone was
+active. Its subsequent blend and 20 s policy segment are therefore not a clean
+test of a supported real robot's handover. No hidden reset or support was added
+to improve that result. Saved history/goal inputs from 12 samples of each run
+were independently replayed through ONNX with zero action difference.
 
 ## Modeling differences and validation
 

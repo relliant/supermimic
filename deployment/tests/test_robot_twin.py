@@ -1,5 +1,6 @@
 """Read-only kinematic twin: no physics stepping, no DDS, no display."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 import http.client
 import json
@@ -59,6 +60,33 @@ def test_nominal_reference_is_a_finite_standing_row():
                                np.tile(parameters["default_joint_position"], (2, 1)))
 
 
+def test_show_command_cli_attaches_a_read_only_subscriber(monkeypatch):
+    from deployment.robot import lowstate, twin as twin_module
+    from deployment.streaming import protocol
+
+    attached_observers = []
+    monkeypatch.delenv("CYCLONEDDS_URI", raising=False)
+    monkeypatch.setattr(lowstate.LowStateMonitor, "attach", lambda *arguments: None)
+    monkeypatch.setattr(lowstate.LowCommandSubscriber, "attach",
+                        lambda subscriber: attached_observers.append(subscriber))
+    monkeypatch.setattr(protocol, "connect_redis",
+                        lambda *arguments, **keywords: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(TwinRunner, "run",
+                        lambda runner, **keywords: setattr(runner, "received_total", 1))
+    assert twin_module.main(["--interface", "test-interface", "--domain", "0",
+                             "--mjcf", MJCF, "--show-command", "--no-render"]) == 0
+    assert len(attached_observers) == 1
+
+
+def test_framebuffer_fits_requested_web_render_resolution():
+    display = KinematicTwin(MJCF, width=960, height=540)
+    try:
+        assert display.model.vis.global_.offwidth >= display.width
+        assert display.model.vis.global_.offheight >= display.height
+    finally:
+        display.close()
+
+
 @pytest.fixture(scope="module")
 def twin() -> KinematicTwin:
     return KinematicTwin(MJCF, root_height=0.78, width=64, height=48)
@@ -91,7 +119,10 @@ def test_ghost_never_touches_the_measured_state(twin):
     np.testing.assert_allclose(ghost.qpos[root:root + 2],
                                measured_before[root:root + 2], atol=1e-6)
     assert twin.apply_ghost("reference", None) is False
+    assert "reference" not in twin.extra_poses
+    twin.apply_ghost("reference", row)
     assert twin.apply_ghost("reference", np.zeros(70)) is False
+    assert "reference" not in twin.extra_poses
 
 
 def test_ghost_yaw_offset_matches_a_manual_rotation(twin):
@@ -114,22 +145,103 @@ def test_command_ghost_uses_the_measured_root(twin):
     assert twin.apply_pose_target("command", None) is False
 
 
-def test_reference_preview_keeps_the_first_row_of_the_latest_window():
+def test_reference_preview_selects_newest_buffered_pose_and_clears_invalid_or_missing():
     preview = ReferencePreview()
     rows = np.zeros((4, 71), dtype=np.float32)
     rows[:, 3] = 1.0
     rows[:, 0] = [10.0, 11.0, 12.0, 13.0]
     packet = LiveReferencePacket("controller", "session", 0, 1000.0, "start", "pico",
                                  1, 1000.0, 999.94, rows)
-    preview.ingest(packet.encode())
+    preview.ingest(packet.encode(), now=10.0)
     assert preview.messages == 1
-    assert preview.row is not None and preview.row[0] == pytest.approx(10.0)
-    assert preview.age_seconds() is not None
-    preview.ingest(b"not json")
+    assert preview.row is not None and preview.row[0] == pytest.approx(13.0)
+    assert preview.reference_time == pytest.approx(1000.0)
+    assert preview.preview_state == "live"
+    assert preview.age_seconds(now=10.25) == pytest.approx(0.25)
+    preview.ingest(b"not json", now=10.3)
     assert preview.invalid == 1
     assert preview.last_error
-    preview.ingest(None)
+    assert preview.row is None and preview.preview_state == "invalid"
+    preview.ingest(None, now=10.4)
     assert preview.messages == 1
+    assert preview.preview_state == "unavailable"
+
+
+def test_preview_moves_when_overlapping_history_first_row_does_not():
+    from deployment.teleop.reference import BufferedReference
+
+    buffer = BufferedReference(10, filter_tau=0, recenter=False)
+    preview = ReferencePreview()
+    first_rows, displayed_positions = [], []
+    for sample_index in range(26):
+        position = np.zeros(36)
+        position[3] = 1.0
+        position[7] = sample_index * 0.01
+        buffer.add(position, source_sequence=sample_index, source_time=1000 + sample_index * 0.02)
+        chunk = buffer.chunk()
+        if chunk is None:
+            continue
+        reference_time, rows = chunk
+        packet = LiveReferencePacket(
+            "controller", "session", len(first_rows), buffer.source_time,
+            "start" if not first_rows else "frame", "pico", sample_index,
+            buffer.source_time, reference_time, rows,
+        )
+        preview.ingest(packet.encode(), now=10 + sample_index * 0.02)
+        first_rows.append(rows[0, 7])
+        displayed_positions.append(preview.row[7])
+    assert len(first_rows) > 5
+    np.testing.assert_allclose(first_rows, first_rows[0])
+    assert np.all(np.diff(displayed_positions) > 0)
+
+
+def test_duplicate_and_reordered_packets_do_not_refresh_or_revive_preview():
+    rows = np.stack([reference_row(), reference_row(joints=np.full(29, 0.1))])
+    packet = LiveReferencePacket("controller", "session", 1, 1000.0, "frame", "pico",
+                                 1, 1000.0, 999.98, rows)
+    preview = ReferencePreview()
+    preview.ingest(packet.encode(), now=10)
+    preview.ingest(packet.encode(), now=10.5)
+    assert preview.messages == 1 and preview.duplicates == 1
+    assert preview.age_seconds(now=10.5) == 0.5
+    preview.ingest(replace(packet, sequence=0).encode(), now=10.6)
+    assert preview.sequence == 1 and preview.received_at == 10
+    preview.ingest(packet.encode(), now=11.01)
+    assert preview.row is None and preview.preview_state == "stale"
+    preview.ingest(packet.encode(), now=11.1)
+    assert preview.row is None
+    advanced = replace(packet, sequence=2, source_sequence=2, source_time=1000.02, sent_at=1000.02)
+    preview.ingest(advanced.encode(), now=11.2)
+    assert preview.row is not None and preview.preview_state == "live"
+    assert preview.last_error == ""
+
+
+def test_stop_clears_ghost_and_requires_a_new_session_to_resume():
+    rows = np.stack([reference_row(), reference_row()])
+    packet = LiveReferencePacket("controller", "session", 0, 1000.0, "start", "pico",
+                                 1, 1000.0, 999.98, rows)
+    preview = ReferencePreview()
+    preview.ingest(packet.encode(), now=10)
+    preview.ingest(replace(packet, sequence=1, state="stop", reference=None).encode(), now=10.1)
+    assert preview.row is None and preview.preview_state == "stopped"
+    preview.ingest(None, now=10.15)  # Redis key expiry cannot reopen a stopped session.
+    preview.ingest(replace(packet, sequence=2, state="frame").encode(), now=10.2)
+    assert preview.row is None
+    preview.ingest(replace(packet, session_id="new-session").encode(), now=10.3)
+    assert preview.row is not None
+    assert preview.preview_state == "live" and preview.sequence == 0
+
+
+def test_new_packet_sequence_without_source_progress_does_not_look_fresh():
+    rows = np.stack([reference_row(), reference_row()])
+    packet = LiveReferencePacket("controller", "session", 0, 1000.0, "start", "pico",
+                                 1, 1000.0, 999.98, rows)
+    preview = ReferencePreview()
+    preview.ingest(packet.encode(), now=10)
+    preview.ingest(replace(packet, sequence=1, state="frame", sent_at=1000.5).encode(), now=10.5)
+    assert preview.row is None and preview.preview_state == "stale"
+    assert preview.received_at == 10
+    assert "without body source progression" in preview.last_error
 
 
 def test_frame_slot_and_store_are_thread_safe_handoffs():
@@ -230,6 +342,23 @@ def test_status_reports_no_data_before_any_measurement():
     json.dumps(status, allow_nan=False)
 
 
+def test_runner_removes_rendered_ghost_and_reference_column_when_key_disappears(twin):
+    rows = np.stack([reference_row(), reference_row(joints=np.full(29, 0.1))])
+    packet = LiveReferencePacket("controller", "session", 0, 1000.0, "start", "pico",
+                                 1, 1000.0, 999.98, rows)
+    client = StubClient({"supermimic:pico:reference": packet.encode()})
+    runner = build_runner(twin=twin, monitor=StubMonitor(snapshot()), client=client)
+    runner.step()
+    assert "reference" in twin.extra_poses
+    np.testing.assert_allclose(json.loads(runner.store.get())["joints"]["reference"], 0.1)
+    client.values.clear()
+    runner.step()
+    status = runner.build_status(runner.monitor.snapshot())
+    assert "reference" not in twin.extra_poses
+    assert status["joints"]["reference"] is None
+    assert status["reference"]["preview_state"] == "unavailable"
+
+
 def test_status_carries_measured_reference_and_command_columns():
     monitor = StubMonitor(snapshot(position=np.full(JOINT_COUNT, 0.1)))
     observer = LowCommandObserver()
@@ -246,9 +375,9 @@ def test_status_carries_measured_reference_and_command_columns():
     rows = np.zeros((4, 71), dtype=np.float32)
     rows[:, 3] = 1.0
     rows[:, 7:36] = 0.3
-    runner.reference.ingest(
-        LiveReferencePacket("controller", "session", 0, 1000.0, "start", "pico",
-                            1, 1000.0, 999.94, rows).encode())
+    client.values["supermimic:pico:reference"] = LiveReferencePacket(
+        "controller", "session", 0, 1000.0, "start", "pico",
+        1, 1000.0, 999.94, rows).encode()
     runner.step()
     status = json.loads(runner.store.get())
     assert status["phase"] == "TRACKING"
@@ -259,6 +388,8 @@ def test_status_carries_measured_reference_and_command_columns():
     assert status["reference"]["controller_delay"] == pytest.approx(0.21)
     assert status["reference"]["clock_offset"] == pytest.approx(12.5)
     assert status["reference"]["yaw_alignment_source"] == "controller"
+    assert status["reference"]["selection"] == "newest_buffered_pose"
+    assert status["reference"]["preview_state"] == "live"
     assert status["diagnostics"]["maximum_torque_ratio"] is not None
     assert status["imu_convention"]["frame"] == "torso_as_pelvis"
     json.dumps(status, allow_nan=False)

@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 
 from deployment.robot.control import (
-    PHASE_HOLD, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING, PHASE_WAITING,
-    RobotAdapter, TeleopController, build_publish_target, take_ownership,
+    PHASE_HOLD, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING, PHASE_WAITING, PHASE_STANDING,
+    PHASE_STAND_HOLD, PHASE_POLICY_BLEND, smooth_fraction, OperatorStopWatcher,
+    RobotAdapter, TeleopController, build_publish_target, take_ownership, warmup_standing_policy,
 )
 from deployment.robot.gains import ControllerGains
 from deployment.robot.lowcmd import CommandMailbox
@@ -107,6 +108,7 @@ class FakeRedis:
         self.statuses = []
         self.owner = None
         self.released = False
+        self.lock_options = None
 
     def get(self, key):
         if key.endswith(":status"):
@@ -118,15 +120,23 @@ class FakeRedis:
             if self.owner is not None:
                 return False
             self.owner = value
+            self.lock_options = {"nx": nx, "ex": ex}
             return True
         self.statuses.append(json.loads(value))
         return True
 
     def eval(self, script, number_keys, *arguments):
+        if number_keys == 2:
+            if arguments[2] != self.owner:
+                return 0
+            assert "'EX', 2" in script
+            self.statuses.append(json.loads(arguments[3]))
+            return 1
         if number_keys == 1:
             if arguments[1] != self.owner:
                 return 0
-            if "expire" in script:
+            if "'del'" not in script:
+                assert "expire" not in script
                 return 1
             self.owner = None
             self.released = True
@@ -171,7 +181,7 @@ class Harness:
     """A controller wired to fakes, with an injectable clock."""
 
     def __init__(self, gains, *, state=None, policy=None, mode="shadow", seconds=None,
-                 metrics_path=None, recorder=None):
+                 metrics_path=None, recorder=None, skip_startup=True):
         self.clock = [0.0]
         self.wall = [WALL]
         self.state = state or FakeState()
@@ -185,10 +195,7 @@ class Harness:
             self.targets.append if mode == "shadow" else self.mailbox.store,
             monotonic=lambda: self.clock[0],
         )
-        self.receiver = LiveReferenceReceiver(
-            CONTROLLER_ID, GOAL_FRAMES, source_timeout=0.5, hold_timeout=0.12,
-            max_delay=1.0,
-        )
+        self.receiver = LiveReferenceReceiver(CONTROLLER_ID, GOAL_FRAMES)
         self.controller = TeleopController(
             client=self.client, channel=CHANNEL, receiver=self.receiver,
             adapter=self.adapter, monitor=self.monitor, gains=gains,
@@ -197,6 +204,10 @@ class Harness:
             monotonic=lambda: self.clock[0], wall_clock=lambda: self.wall[0],
         )
         self.controller._acquire_lock()
+        # Most tests isolate Pico sessions after readiness; startup has its own tests.
+        self.controller.startup_started = skip_startup
+        self.controller.input_ready = skip_startup
+        self.controller.standing_confirmed = skip_startup
         self._frame_sequence = 0
 
     def advance(self, payload, *, dt=0.02):
@@ -249,6 +260,216 @@ def test_shadow_and_teleop_route_targets_differently():
         build_publish_target("autopilot", mailbox)
 
 
+def test_fixed_pose_ramp_uses_quintic_curve_and_frozen_endpoints(gains):
+    built = Harness(gains, skip_startup=False)
+    start = np.linspace(-0.2, 0.2, JOINT_COUNT)
+    destination = gains.standing_joint_position.copy()
+    built.adapter.begin_pose_ramp(start, destination, 4.0)
+    original_start, original_destination = start.copy(), destination.copy()
+    start[:] = 100
+    destination[:] = -100
+    built.policy.action[:] = 500  # No learned output may influence this ramp.
+    for elapsed in (0, 1, 2, 3, 4):
+        built.clock[0] = elapsed
+        built.state.position[:] = 1.0  # Feedback changes must not move frozen endpoints.
+        built.adapter.advance()
+        expected = original_start + smooth_fraction(elapsed / 4) * (original_destination - original_start)
+        np.testing.assert_allclose(built.targets[-1], expected, atol=1e-12)
+    assert built.policy.calls == 0
+    assert built.adapter.mode == "pose"
+    built.clock[0] = 100
+    built.adapter.advance()
+    np.testing.assert_array_equal(built.targets[-1], original_destination)
+
+
+def test_quintic_blend_has_flat_velocity_and_acceleration_at_endpoints():
+    step_size = 1e-4
+    assert smooth_fraction(-1) == 0 and smooth_fraction(2) == 1
+    assert smooth_fraction(0.5) == 0.5
+    for center in (0, 1):
+        velocity = (smooth_fraction(center + step_size) - smooth_fraction(center - step_size)) / (2 * step_size)
+        acceleration = (smooth_fraction(center + step_size) - 2 * smooth_fraction(center)
+                        + smooth_fraction(center - step_size)) / step_size**2
+        assert abs(velocity) < 1e-6 and abs(acceleration) < 0.002
+
+
+def test_terminal_standing_confirmation_is_an_explicit_separate_command(monkeypatch):
+    import io
+    from deployment.robot import control
+
+    stream = io.StringIO("s\ninvalid\nq\n")
+    monkeypatch.setattr(control.select, "select", lambda *arguments: ([stream], [], []))
+    watcher = OperatorStopWatcher(stream, enabled=True)
+    assert not watcher.poll() and watcher.standing_confirmation
+    assert not watcher.poll() and not watcher.standing_confirmation
+    assert watcher.poll() and not watcher.standing_confirmation
+    assert not OperatorStopWatcher(stream, enabled=False).poll()
+
+
+def test_fixed_standing_preparation_holds_without_policy_or_pico_until_confirmed(gains):
+    hanging_position = np.full(JOINT_COUNT, 1.2)
+    built = Harness(gains, state=FakeState(position=hanging_position), skip_startup=False)
+    assert built.advance(start_packet().encode()) == PHASE_PREPARING
+    assert built.policy.calls == 0
+    assert built.receiver.session_count == 0
+    assert built.client.statuses[-1]["input_ready"] is False
+    np.testing.assert_allclose(built.targets[-1], hanging_position, atol=1e-6)
+    np.testing.assert_array_equal(built.state.position, hanging_position)
+    np.testing.assert_allclose(built.adapter.window[:, 7:36],
+                               np.tile(gains.standing_joint_position, (GOAL_FRAMES + 1, 1)))
+    np.testing.assert_allclose(built.adapter.window[:, 36:], 0.0)
+    assert built.adapter.alignment is None  # Pico heading is not fixed by startup.
+    assert not built.controller.confirm_standing()  # Early confirmation is not queued.
+    assert built.advance(None, dt=gains.preparation_seconds + 0.01) == PHASE_STAND_HOLD
+    np.testing.assert_allclose(built.targets[-1], gains.standing_joint_position)
+    assert not built.controller.input_ready
+    calls_before = built.policy.calls
+    for _ in range(5):
+        built.advance(None)
+    assert built.policy.calls == calls_before == 0
+    assert built.receiver.control_steps == 0
+    assert built.client.statuses[-1]["input_ready"] is False
+    assert built.client.statuses[-1]["startup"]["awaiting_confirmation"]
+    # Even a valid Pico start cannot release the manual fixed-pose hold.
+    built.advance(start_packet(now=built.wall[0]).encode(), dt=60)
+    assert built.controller.phase == PHASE_STAND_HOLD
+    assert built.receiver.session_count == 0 and built.policy.calls == 0
+    np.testing.assert_array_equal(built.state.position, hanging_position)
+
+
+def complete_startup(built):
+    built.advance(None)
+    built.advance(None, dt=built.adapter.gains.preparation_seconds + 0.01)
+    assert built.controller.confirm_standing()
+    assert built.advance(None) == PHASE_POLICY_BLEND
+    built.advance(None, dt=built.adapter.gains.policy_blend_seconds + 0.01)
+    assert built.controller.input_ready
+
+
+def test_standing_policy_blends_only_after_local_confirmation(gains):
+    policy = FakePolicy(np.full(JOINT_COUNT, 0.4))
+    built = Harness(gains, policy=policy, skip_startup=False)
+    built.advance(None)
+    built.advance(None, dt=gains.preparation_seconds + 0.01)
+    assert policy.calls == 0
+    fixed_target = built.targets[-1].copy()
+    assert built.controller.confirm_standing()
+    assert not built.controller.confirm_standing()  # Do not restart an active handover.
+    assert built.advance(None, dt=0) == PHASE_POLICY_BLEND
+    np.testing.assert_array_equal(built.targets[-1], fixed_target)
+    assert built.adapter.history is not None and built.policy.calls == 1
+    assert not built.controller.input_ready
+    built.advance(None, dt=gains.policy_blend_seconds * 0.25)
+    expected = fixed_target + smooth_fraction(0.25) * (
+        gains.default_joint_position + gains.action_scale * 0.4 - fixed_target)
+    np.testing.assert_allclose(built.targets[-1], expected, atol=1e-8)
+    np.testing.assert_allclose(built.adapter.previous_action,
+                               (expected - gains.default_joint_position) / gains.action_scale,
+                               atol=1e-6)
+    built.advance(None, dt=gains.policy_blend_seconds)
+    assert built.controller.phase == PHASE_STANDING and built.controller.input_ready
+    np.testing.assert_allclose(built.targets[-1], gains.default_joint_position + gains.action_scale * 0.4)
+
+
+def test_first_pico_session_does_not_require_matching_the_hanging_pose(gains):
+    built = Harness(gains, state=FakeState(position=np.ones(JOINT_COUNT)), skip_startup=False)
+    complete_startup(built)
+    previous_target = built.adapter.last_target.copy()
+    first = start_packet(now=built.wall[0], joints=np.full(JOINT_COUNT, -0.3))
+    assert built.advance(first.encode()) == PHASE_PREPARING
+    assert built.controller.rejection is None
+    np.testing.assert_allclose(built.adapter.ramp_origin, previous_target)
+    assert built.adapter.history is None
+    calls_before = built.policy.calls
+    built.frame(first, joints=np.full(JOINT_COUNT, -0.3))
+    assert built.policy.calls == calls_before + 1
+    assert built.adapter.mode == "policy_ramp"
+
+
+def test_nonfinite_startup_cannot_advertise_pico_readiness(gains):
+    built = Harness(gains, policy=FakePolicy(non_finite=True), skip_startup=False)
+    built.advance(None)
+    built.advance(None, dt=gains.preparation_seconds + 0.01)
+    assert built.controller.confirm_standing()
+    before = len(built.targets)
+    built.advance(None)
+    built.advance(None, dt=gains.policy_blend_seconds + 1)
+    assert built.controller.phase == PHASE_POLICY_BLEND
+    assert not built.controller.input_ready and len(built.targets) == before
+    assert built.adapter.discarded_ticks == 2
+
+
+@pytest.mark.parametrize("gap_kind", ["nonfinite", "missing_state"])
+def test_policy_handover_pauses_across_failed_inference_without_skipping_blend(gains, gap_kind):
+    policy = FakePolicy(np.full(JOINT_COUNT, 1.0))
+    built = Harness(gains, policy=policy, skip_startup=False)
+    built.advance(None)
+    built.advance(None, dt=gains.preparation_seconds + 0.01)
+    assert built.controller.confirm_standing()
+    fixed_target = built.targets[-1].copy()
+    built.advance(None)
+    np.testing.assert_array_equal(built.targets[-1], fixed_target)
+    supplier = built.adapter.snapshot_supplier
+    if gap_kind == "nonfinite":
+        policy.non_finite = True
+    else:
+        built.adapter.snapshot_supplier = lambda: None
+    built.advance(None, dt=10)
+    policy.non_finite = False
+    built.adapter.snapshot_supplier = supplier
+    built.advance(None, dt=10)
+    np.testing.assert_array_equal(built.targets[-1], fixed_target)
+    assert built.controller.phase == PHASE_POLICY_BLEND
+    assert not built.controller.input_ready
+    assert built.adapter.policy_blend_elapsed == 0
+    built.advance(None, dt=gains.policy_blend_seconds / 2)
+    expected = fixed_target + 0.5 * (
+        gains.default_joint_position + gains.action_scale - fixed_target)
+    np.testing.assert_allclose(built.targets[-1], expected)
+    assert not built.controller.input_ready
+    built.advance(None, dt=gains.policy_blend_seconds / 2)
+    assert built.controller.input_ready
+
+
+def test_shadow_standing_has_no_motor_mailbox(gains):
+    built = Harness(gains, skip_startup=False)
+    built.adapter.publish_target = build_publish_target("shadow", built.mailbox)
+    complete_startup(built)
+    assert built.adapter.steps == 2
+    assert built.mailbox.load() is None
+    assert built.controller.publisher is None and built.controller.writer is None
+
+
+def test_control_path_warmup_discards_outputs_and_does_not_change_measured_state(gains):
+    state = FakeState(position=np.full(JOINT_COUNT, 1.2))
+    policy = FakePolicy()
+    before = state.position.copy()
+    report = warmup_standing_policy(policy, gains, state.snapshot())
+    assert policy.calls == report["steps"] == 10
+    assert report["published"] is False
+    assert report["max_tick_seconds"] >= report["last_tick_seconds"] >= 0
+    np.testing.assert_array_equal(state.position, before)
+    with pytest.raises(RuntimeError, match="warmup"):
+        warmup_standing_policy(FakePolicy(non_finite=True), gains, state.snapshot())
+
+
+def test_seconds_bounds_standing_startup_without_any_pico_input(gains):
+    built = Harness(gains, skip_startup=False, seconds=0.1)
+    built.client.owner = None  # run() acquires its own lease.
+
+    def advance_clock(seconds):
+        built.clock[0] += max(seconds, 0.02)
+        built.wall[0] = WALL + built.clock[0]
+
+    built.controller._sleep = advance_clock
+    assert built.controller.run() == 0
+    assert built.controller.phase == "STOPPED"
+    assert built.controller.stop_reason == "--seconds elapsed"
+    assert built.receiver.session_count == 0
+    assert built.policy.calls == 0  # Bounded check stopped during the fixed-pose ramp.
+    assert built.client.released
+
+
 def test_waiting_state_publishes_the_anchor_pose_and_never_runs_the_policy(harness):
     harness.adapter.hold_pose(np.full(JOINT_COUNT, 0.05))
     harness.adapter.publish_target = harness.targets.append
@@ -258,9 +479,9 @@ def test_waiting_state_publishes_the_anchor_pose_and_never_runs_the_policy(harne
     assert harness.policy.calls == 0
 
 
-def test_phase_is_waiting_until_a_session_arrives(harness):
-    assert harness.advance(None) == PHASE_WAITING
-    assert harness.advance(None) == PHASE_WAITING
+def test_ready_phase_is_standing_until_a_session_arrives(harness):
+    assert harness.advance(None) == PHASE_STANDING
+    assert harness.advance(None) == PHASE_STANDING
     assert harness.adapter.mode == "pose"
     assert harness.controller.phase != PHASE_HOLD
 
@@ -268,12 +489,15 @@ def test_phase_is_waiting_until_a_session_arrives(harness):
 def test_first_session_starts_a_preparation_ramp_then_tracks(harness):
     packet = start_packet()
     assert harness.advance(packet.encode()) == PHASE_PREPARING
-    assert harness.adapter.mode == "ramp"
+    assert harness.adapter.mode == "policy_ramp"
     # The receiver acknowledges the start before it consumes a physical tick.
     assert harness.targets == []
     harness.frame(packet)
     # The ramp begins at the pose measured when the session was established.
-    np.testing.assert_allclose(harness.targets[-1], 0.0, atol=1e-9)
+    assert harness.policy.calls == 1
+    expected = harness.adapter.gains.default_joint_position
+    fraction = smooth_fraction(harness.adapter.ramp_fraction)
+    np.testing.assert_allclose(harness.targets[-1], fraction * expected, atol=1e-9)
     ramp_started = harness.clock[0]
     while harness.clock[0] - ramp_started < gains_preparation() + 0.1:
         harness.frame(packet)
@@ -454,6 +678,8 @@ def test_reentry_far_from_the_measured_pose_is_refused_and_reported(gains):
         built.advance(first.encode())
         built.stop(first)
         assert built.controller.phase == PHASE_HOLD
+        previous_reference = built.adapter.window.copy()
+        calls_before = built.policy.calls
 
         # The operator's new start pose is far from the robot's.
         far = np.full(JOINT_COUNT, 1.5)
@@ -461,7 +687,10 @@ def test_reentry_far_from_the_measured_pose_is_refused_and_reported(gains):
         built.advance(second.encode())
         assert built.controller.rejection is not None
         assert built.controller.phase == PHASE_HOLD
-        assert built.adapter.mode == "pose"
+        assert built.adapter.mode == "policy"
+        np.testing.assert_array_equal(built.adapter.window, previous_reference)
+        assert built.policy.calls == calls_before + 1
+        assert built.receiver.state == "stopped"
         reported = built.controller.rejection.describe()
         assert reported["session_id"] == "second"
         assert len(reported["joints"]) == JOINT_COUNT
@@ -483,7 +712,7 @@ def test_reentry_within_limit_ramps_and_resets_the_history(gains):
         near = np.full(JOINT_COUNT, 0.05)
         second = start_packet(session_id="second", now=built.wall[0], joints=near)
         assert built.advance(second.encode()) == PHASE_REENTRY
-        assert built.adapter.mode == "ramp"
+        assert built.adapter.mode == "policy_ramp"
         assert built.adapter.history is None  # stale history is dropped
         np.testing.assert_allclose(built.adapter.previous_action, 0.0)
         assert built.controller.rejection is None
@@ -520,7 +749,7 @@ def test_status_heartbeat_advances_for_the_producer(gains):
         status = built.client.statuses[-1]
         assert status["controller_id"] == built.receiver.controller_id
         assert status["stream_mode"] == "live"
-        assert status["phase"] in (PHASE_WAITING, PHASE_HOLD, PHASE_TRACKING)
+        assert status["phase"] in (PHASE_STANDING, PHASE_HOLD, PHASE_TRACKING)
         assert status["control_mode"] == "shadow"
         json.dumps(status, allow_nan=False)
     finally:
@@ -555,6 +784,17 @@ def test_a_second_controller_cannot_take_the_channel(gains):
     finally:
         first.receiver.stop("done")
         first.controller.shutdown()
+
+
+def test_controller_owner_does_not_expire_after_a_long_tick(gains):
+    built = Harness(gains)
+    assert built.client.lock_options == {"nx": True, "ex": None}
+    owner = built.client.owner
+    built.advance(None, dt=60)
+    assert built.client.owner == owner
+    assert not built.controller.stop_requested
+    built.shutdown()
+    assert built.client.released
 
 
 def test_take_ownership_releases_an_active_controller():

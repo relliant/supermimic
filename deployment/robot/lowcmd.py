@@ -6,8 +6,8 @@ the 29 body motors with ``dq = 0`` and ``tau = 0``, and slots 29..34 left at the
 zero initialisation so hand motors are never commanded. The CRC covers the same
 bytes the vendor controller validates.
 
-The published target is exactly ``q0 + action_scale * action``. There is no
-position clamp, rate limit or ``[-1, 1]`` clipping anywhere in this path.
+Targets come from the controller's fixed-pose preparation, policy blend or
+steady ``q0 + action_scale * action`` path. This writer does not reshape them.
 """
 
 from __future__ import annotations
@@ -20,10 +20,15 @@ import time
 
 import numpy as np
 
+from deployment.robot.lifecycle import defer_sigint
 from deployment.robot.lowstate import JOINT_COUNT, message_crc
 from deployment.robot.safety import damping_gains
 
 COMMAND_PERIOD = 0.002
+
+
+class WriterJoinTimeout(RuntimeError):
+    """The writer is still alive; its publisher and feedback must stay open."""
 
 
 def default_command_factory():
@@ -95,7 +100,7 @@ class LowCommandWriter:
 
     No freshness, tilt, torque or temperature condition stops publication, and no
     check can end a control phase. The only additional command this class ever
-    sends is the operator-requested damping ramp on ``stop``.
+    sends is bounded damping on ``stop`` or after a publishing exception.
     """
 
     def __init__(self, publish, gains, *, mailbox: CommandMailbox | None = None,
@@ -116,8 +121,12 @@ class LowCommandWriter:
         self._clock = clock
         self._sleep = sleep
         self._stop = threading.Event()
+        self._finished = threading.Event()
         self._thread: threading.Thread | None = None
+        self._started = False
+        self._lifecycle_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._error: str | None = None
         self.sends = 0
         self.periods_late = 0
         self.max_interval = 0.0
@@ -127,20 +136,88 @@ class LowCommandWriter:
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
-        if self._thread is not None:
-            raise RuntimeError("Writer already started")
-        self._thread = threading.Thread(target=self._run, name="lowcmd-writer", daemon=True)
-        self._thread.start()
+        # Shield before publishing the thread handle, including failed launches.
+        with defer_sigint():
+            with self._lifecycle_lock:
+                if self._started or self._stop.is_set():
+                    raise RuntimeError("Writer cannot be restarted after start or shutdown")
+                thread = threading.Thread(target=self._run, name="lowcmd-writer", daemon=True)
+                self._thread = thread
+                try:
+                    thread.start()
+                except BaseException:
+                    if thread.ident is None:
+                        self._thread = None
+                    raise
+                self._started = True
 
-    def stop(self) -> None:
-        """Request a stop, run the damping ramp, and join the writer."""
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0 + self.gains.shutdown_seconds)
-            self._thread = None
+    def stop(self, *, timeout: float | None = None) -> None:
+        """Stop and join, retaining ownership if the bounded wait expires.
+
+        The default wait allows two seconds beyond the damping budget. A caller
+        may choose a shorter finite timeout, but MUST NOT close the publisher
+        after a timeout: retry stop once the blocked write has been released.
+        Successful return proves no writer thread remains; restart is forbidden.
+        """
+        join_timeout = 2.0 + self.gains.shutdown_seconds if timeout is None else timeout
+        if not math.isfinite(join_timeout) or join_timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        # Shield before requesting shutdown or acquiring the lifecycle lock:
+        # KeyboardInterrupt during Thread.join can corrupt its liveness state.
+        with defer_sigint():
+            with self._lifecycle_lock:
+                self._stop.set()
+                if self._thread is not None:
+                    self._thread.join(timeout=join_timeout)
+                    if self._thread.is_alive():
+                        raise WriterJoinTimeout(
+                            "Writer did not stop before timeout; publisher must remain open"
+                        )
+                    self._thread = None
+
+    @property
+    def is_running(self) -> bool:
+        """Whether the writer is alive, including its damping cleanup."""
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    @property
+    def finished(self) -> bool:
+        """Whether the writer's loop and cleanup have exited (not proof of join)."""
+        return self._finished.is_set()
+
+    @property
+    def is_joined(self) -> bool:
+        """Whether no thread is outstanding, including before the first start."""
+        return self._thread is None
+
+    @property
+    def error(self) -> str | None:
+        """Publishing and damping failure evidence, if either phase failed."""
+        with self._lock:
+            return self._error
 
     # -- loop --------------------------------------------------------------
     def _run(self) -> None:
+        try:
+            try:
+                self._publish_loop()
+            except Exception as error:
+                self._record_error("publishing", error)
+            # A normal publishing failure must still attempt bounded damping.
+            try:
+                self._damping_phase()
+            except Exception as error:
+                self._record_error("damping", error)
+        finally:
+            self._finished.set()
+
+    def _record_error(self, phase: str, error: Exception) -> None:
+        description = f"{phase} failed: {type(error).__name__}: {error}"
+        with self._lock:
+            self._error = description if self._error is None else f"{self._error}; {description}"
+
+    def _publish_loop(self) -> None:
         deadline = self._clock()
         previous_send: float | None = None
         while not self._stop.is_set():
@@ -148,7 +225,7 @@ class LowCommandWriter:
             if command is not None:
                 snapshot = self.snapshot_supplier() if self.snapshot_supplier else None
                 mode_machine = 0 if snapshot is None else snapshot.mode_machine
-                self.publish(build_low_command(
+                self._publish_command(build_low_command(
                     position=command.position, mode_machine=mode_machine,
                     kp=self.gains.kp, kd=self.gains.kd, factory=self.factory,
                 ))
@@ -168,7 +245,6 @@ class LowCommandWriter:
                     self.periods_late += 1
                 deadline = now
             self._sleep(max(0.0, deadline - self._clock()))
-        self._damping_phase()
 
     def _damping_phase(self) -> None:
         """Bounded damping using only fresh, finite feedback."""
@@ -186,13 +262,17 @@ class LowCommandWriter:
                 self.damping_skipped = True
                 return
             kp, kd = damping_gains(snapshot.joint_velocity, self.gains)
-            self.publish(build_low_command(
+            self._publish_command(build_low_command(
                 position=np.zeros(JOINT_COUNT), mode_machine=snapshot.mode_machine,
                 kp=kp, kd=kd, factory=self.factory,
             ))
             with self._lock:
                 self.damping_sends += 1
             self._sleep(self.period)
+
+    def _publish_command(self, command) -> None:
+        if self.publish(command) is False:
+            raise RuntimeError("DDS publisher returned failure")
 
     # -- reporting ---------------------------------------------------------
     def statistics(self) -> dict:
@@ -207,4 +287,8 @@ class LowCommandWriter:
                 "max_interval_seconds": self.max_interval,
                 "p99_interval_seconds": percentile,
                 "target_period_seconds": self.period,
+                "active": self.is_running,
+                "finished": self.finished,
+                "joined": self.is_joined,
+                "error": self._error,
             }

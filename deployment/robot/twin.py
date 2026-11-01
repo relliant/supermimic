@@ -29,10 +29,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 from deployment.robot.gains import ControllerGains
-from deployment.robot.lowstate import LowCommandObserver, LowStateMonitor
+from deployment.robot.lowstate import LowCommandObserver, LowCommandSubscriber, LowStateMonitor
 from deployment.robot.safety import diagnose
+from deployment.simulation.hand_visuals import VISUAL_HAND_CHOICES, resolve_cli_choice
 from deployment.streaming.live import decode_live
-from deployment.streaming.protocol import packet_key, status_key
+from deployment.streaming.protocol import CONTROL_DT, packet_key, status_key
 
 REFERENCE_ROW_DIM = 71
 
@@ -50,7 +51,8 @@ class KinematicTwin:
     """MuJoCo display model driven only by measured state."""
 
     def __init__(self, mjcf, *, root_height: float = 0.78,
-                 width: int = 960, height: int = 540) -> None:
+                 width: int = 960, height: int = 540,
+                 hand_visuals=None) -> None:
         import mujoco
 
         from deployment.common.contract import robot_parameters
@@ -65,7 +67,11 @@ class KinematicTwin:
             directory=None, joint_names=self.joint_names,
             reference=nominal_reference(parameters, self.root_height), **bundle_values,
         )
-        self.model, self.data, self.mapping = build_model(mjcf, bundle, preserve_visual_only=True)
+        self.model, self.data, self.mapping = build_model(
+            mjcf, bundle, preserve_visual_only=True, hand_visuals=hand_visuals)
+        # MuJoCo's default offscreen buffer is smaller than the web view.
+        self.model.vis.global_.offwidth = max(self.model.vis.global_.offwidth, width)
+        self.model.vis.global_.offheight = max(self.model.vis.global_.offheight, height)
         self.model.vis.headlight.ambient[:] = [0.5, 0.5, 0.5]
         self.model.vis.headlight.diffuse[:] = [0.7, 0.7, 0.7]
         ground = self.model.geom("supermimic_bridge_ground").id
@@ -124,12 +130,14 @@ class KinematicTwin:
                     *, anchor_xy: bool = True, yaw_offset_radians: float | None = None) -> bool:
         import mujoco
 
-        data = self._pose_data(name)
         if reference_row is None:
+            self.extra_poses.pop(name, None)
             return False
         row = np.asarray(reference_row, dtype=np.float64)
-        if row.shape != (REFERENCE_ROW_DIM,):
+        if row.shape != (REFERENCE_ROW_DIM,) or not np.isfinite(row).all():
+            self.extra_poses.pop(name, None)
             return False
+        data = self._pose_data(name)
         root = self.mapping.root_qpos_address
         quaternion = row[3:7].copy()
         if yaw_offset_radians:
@@ -193,37 +201,80 @@ class KinematicTwin:
 
 @dataclass
 class ReferencePreview:
-    """Latest Pico reference row, decoded directly from the Redis packet."""
+    """Newest buffered pose, not the controller's delayed playback cursor.
+
+    Freshness here means observed source progression on the twin's monotonic
+    clock, not absolute acquisition age across unsynchronised machines.
+    """
 
     row: np.ndarray | None = None
     received_at: float | None = None
     source_time: float | None = None
     name: str = "waiting"
     session_id: str | None = None
+    controller_id: str | None = None
+    sequence: int = -1
+    packet_state: str | None = None
+    source_sequence: int | None = None
+    reference_time: float | None = None
+    preview_state: str = "waiting"
+    progress_timeout: float = 1.0
     messages: int = 0
+    duplicates: int = 0
     invalid: int = 0
     last_error: str = ""
 
-    def age_seconds(self) -> float | None:
-        return None if self.received_at is None else time.monotonic() - self.received_at
+    def age_seconds(self, *, now: float | None = None) -> float | None:
+        current_time = time.monotonic() if now is None else now
+        return None if self.received_at is None else current_time - self.received_at
 
-    def ingest(self, payload: bytes | None) -> None:
+    def ingest(self, payload: bytes | None, *, now: float | None = None) -> None:
+        current_time = time.monotonic() if now is None else now
+        age = self.age_seconds(now=current_time)
+        if self.row is not None and age is not None and age > self.progress_timeout:
+            self.row = None
+            self.preview_state = "stale"
         if payload is None:
+            self.row = None
+            self.preview_state = "waiting" if self.session_id is None else "unavailable"
             return
         try:
-            packet = decode_live(payload, 1, now=time.time(), max_age=1.0, check_freshness=False)
+            packet = decode_live(payload, 1)
         except (ValueError, TypeError) as error:
             self.invalid += 1
             self.last_error = str(error)
+            self.row = None
+            self.preview_state = "invalid"
             return
-        if packet.reference is None:
+        same_session = (packet.controller_id == self.controller_id
+                        and packet.session_id == self.session_id)
+        if same_session and (packet.sequence <= self.sequence or self.packet_state == "stop"):
+            self.duplicates += 1
             return
-        self.row = np.asarray(packet.reference[0], dtype=np.float64)
-        self.received_at = time.monotonic()
-        self.source_time = packet.source_time
-        self.name = packet.name
+        self.controller_id = packet.controller_id
         self.session_id = packet.session_id
+        self.sequence = packet.sequence
+        self.packet_state = packet.state
         self.messages += 1
+        if packet.reference is None:
+            self.row = None
+            self.preview_state = "stopped"
+            return
+        if same_session and self.source_sequence is not None and (
+                packet.source_sequence <= self.source_sequence or packet.source_time <= self.source_time):
+            self.row = None
+            self.preview_state = "stale"
+            self.last_error = "Reference packet advanced without body source progression"
+            return
+        # Chunks retain overlapping history; their first row may stay unchanged.
+        self.row = np.asarray(packet.reference[-1], dtype=np.float64).copy()
+        self.reference_time = packet.reference_time + (len(packet.reference) - 1) * CONTROL_DT
+        self.received_at = current_time
+        self.source_time = packet.source_time
+        self.source_sequence = packet.source_sequence
+        self.name = packet.name
+        self.preview_state = "live"
+        self.last_error = ""
 
 
 class FrameSlot:
@@ -297,7 +348,8 @@ PAGE = """<!doctype html>
 <body>
 <header><h1>G1 read-only twin</h1>
 <div id="phase">waiting for data</div></header>
-<div class="banner">Solid body = measured. Blue ghost = Pico reference.
+<div class="banner">Solid body = measured. Blue ghost = newest buffered Pico pose
+(not the controller playback cursor); hidden when stopped, missing or stalled.
 Orange ghost = commanded target. World XY and height are NOT measured; the IMU is the
 torso IMU used directly as the policy base (torso_as_pelvis).</div>
 <main>
@@ -318,12 +370,15 @@ async function tick(){
   const d=s.diagnostics||{};
   document.getElementById('phase').textContent =
     `phase=${s.phase} reference=${s.reference.state} addr=${s.address} `
+    +`preview=${s.reference.preview_state} `
     +`state_age=${fmt(s.state_age_seconds)}s crc_fail=${s.counters.crc_failures} `
     +`tilt=${fmt(d.tilt_error_radians)}/${fmt(d.tilt_limit_radians,2)} `
     +`inference=${fmt(d.inference_seconds)}s discarded=${d.discarded_ticks}`;
   const rows=[
     ['HOLD for', fmt(s.hold_seconds,1)+' s'],
-    ['reference age', fmt(s.reference.age_seconds)+' s'],
+    ['preview progress age', fmt(s.reference.age_seconds)+' s'],
+    ['preview selection', s.reference.selection||'--'],
+    ['preview error', s.reference.last_error||'none'],
     ['reference delay', fmt(s.reference.controller_delay)+' s'],
     ['clock offset', fmt(s.reference.clock_offset)+' s'],
     ['render fps', fmt(s.render_fps,1)],
@@ -512,7 +567,7 @@ class TwinRunner:
             payload = self.client.get(packet_key(self.reference_channel))
         except Exception:  # noqa: BLE001
             payload = None
-        self.reference.ingest(payload)
+        self.reference.ingest(payload, now=self._monotonic())
 
     def alignment_offset(self) -> float | None:
         adapter = self.controller_status.get("adapter") or {}
@@ -571,7 +626,13 @@ class TwinRunner:
             "reference": {
                 "state": status.get("state") or "unknown",
                 "name": self.reference.name,
-                "age_seconds": self.reference.age_seconds(),
+                "age_seconds": self.reference.age_seconds(now=now),
+                "preview_state": self.reference.preview_state,
+                "selection": "newest_buffered_pose",
+                "reference_time": self.reference.reference_time,
+                "source_time": self.reference.source_time,
+                "progress_timeout_seconds": self.reference.progress_timeout,
+                "duplicates": self.reference.duplicates,
                 "controller_delay": status.get("reference_delay_seconds"),
                 "clock_offset": status.get("clock_offset_seconds"),
                 "messages": self.reference.messages,
@@ -685,10 +746,11 @@ def _positive(value: str) -> float:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--interface", required=True, help="Explicit robot network interface, e.g. eth1")
-    parser.add_argument("--domain", required=True, type=int, help="Verified DDS domain")
+    parser.add_argument("--interface", help="Explicit robot network interface, e.g. eth1")
+    parser.add_argument("--domain", type=int, help="Verified DDS domain")
     parser.add_argument("--mjcf", default=DEFAULT_MJCF)
     parser.add_argument("--gains", help="JSON gains/diagnostic-threshold profile")
+    parser.add_argument("--policy", help="ONNX policy; only inspected by --check")
     parser.add_argument("--channel", default="supermimic:pico",
                         help="Redis channel carrying the controller status")
     parser.add_argument("--reference-channel", help="Redis channel carrying reference packets")
@@ -707,12 +769,31 @@ def main(argv: list[str] | None = None) -> int:
                         help="Serve tables and JSON only (no OpenGL context)")
     parser.add_argument("--show-command", action="store_true",
                         help="Also subscribe to rt/lowcmd read-only and draw the target ghost")
+    parser.add_argument("--visual-hands", choices=list(VISUAL_HAND_CHOICES), default="revo2",
+                        help="Hand geometry to draw: the Revo2 hands (visual only, physics "
+                             "unchanged) or none for the stock rubber hands")
     parser.add_argument("--global-reference", action="store_true",
                         help="Do not anchor the reference ghost to the measured XY")
     parser.add_argument("--seconds", type=_positive)
     parser.add_argument("--metrics")
+    parser.add_argument("--check", action="store_true",
+                        help="Offline readiness report; opens no DDS and no Redis")
+    parser.add_argument("--check-no-render", action="store_true",
+                        help="With --check, skip the offscreen render probe")
     arguments = parser.parse_args(argv)
 
+    if arguments.check:
+        # Read-only self test: no DDS participant, no Redis client, no publisher.
+        from deployment.robot.preflight import format_report, run_preflight
+
+        checks = run_preflight(mjcf=arguments.mjcf, policy=arguments.policy,
+                               gains=arguments.gains,
+                               render=not arguments.check_no_render,
+                               width=arguments.width, height=arguments.height)
+        print(format_report(checks), flush=True)
+        return 0 if all(check.status != "fail" for check in checks) else 1
+    if not arguments.interface or arguments.domain is None:
+        parser.error("--interface and --domain are required unless --check is used")
     if arguments.metrics is not None:
         if os.path.lexists(arguments.metrics) or not os.path.isdir(os.path.dirname(
                 os.path.abspath(arguments.metrics))):
@@ -730,8 +811,10 @@ def main(argv: list[str] | None = None) -> int:
 
         require_assets(arguments.mjcf)
         gains = ControllerGains.load(arguments.mjcf, arguments.gains)
+        hand_visuals = resolve_cli_choice(arguments.visual_hands)
         twin = KinematicTwin(arguments.mjcf, root_height=arguments.root_height,
-                             width=arguments.width, height=arguments.height)
+                             width=arguments.width, height=arguments.height,
+                             hand_visuals=hand_visuals)
         monitor = LowStateMonitor(calibration_wxyz=gains.sensor_to_pelvis_wxyz)
         monitor.attach(arguments.domain, arguments.interface)
         observer = None

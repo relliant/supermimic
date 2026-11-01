@@ -73,13 +73,13 @@ def test_receiver_freshness_and_hold_are_identical_for_any_clock_offset(clock_of
         now = LOCAL + index * 0.02
         assert receiver.tick(simulation, wall_time=now, monotonic_time=index * 0.02)
     assert simulation.steps == 5
-    # A stalled producer must still be detected on the translated time.
-    assert not receiver.tick(simulation, wall_time=LOCAL + 0.9, monotonic_time=0.9)
-    assert receiver.state == "stale"
+    # Source age is diagnostic only, regardless of the two hosts' offset.
+    assert receiver.tick(simulation, wall_time=LOCAL + 900, monotonic_time=900)
+    assert receiver.state == "playing"
 
 
 @pytest.mark.parametrize("clock_offset", [0.0, -300.0])
-def test_late_packet_is_rejected_in_either_clock_domain(clock_offset):
+def test_late_new_session_is_not_rejected_by_age_in_either_clock_domain(clock_offset):
     simulation = FeedbackSimulation()
     receiver = LiveReferenceReceiver("controller", 10)
     packet = make_packet(offset=clock_offset)
@@ -90,10 +90,10 @@ def test_late_packet_is_rejected_in_either_clock_domain(clock_offset):
         1000, remote_now, remote_now - 0.02 * 15,
         make_rows(16, start=remote_now - 0.02 * 15),
     )
-    # A different session arriving very late is rejected, not silently anchored.
+    # A new valid session may re-anchor even if its timestamps are old.
     receiver.ingest(stale.encode(), simulation, wall_time=LOCAL)
-    assert receiver.session_count == 1
-    assert receiver.state == "stale"
+    assert receiver.session_count == 2
+    assert receiver.state == "buffering"
 
 
 def test_receiver_reanchors_once_per_session_and_never_per_packet():
@@ -114,17 +114,16 @@ def test_receiver_reanchors_once_per_session_and_never_per_packet():
     assert receiver.clock.offset == pytest.approx(100.04, abs=1e-6)
 
 
-def test_a_session_whose_clock_jumps_implausibly_is_refused():
+def test_new_session_clock_offset_is_not_an_age_limit():
     simulation = FeedbackSimulation()
     receiver = LiveReferenceReceiver("controller", 10)
     receiver.ingest(make_packet(offset=100.0).encode(), simulation, wall_time=LOCAL)
-    # The same producer would keep its offset; a 150 s jump is a clock step or an
-    # old packet, and must not silently become the new baseline.
+    # New-session clock translation remains diagnostic even after a large jump.
     receiver.ingest(make_packet(offset=250.0, session_id="jumped").encode(),
                     simulation, wall_time=LOCAL + 0.04)
-    assert receiver.session_count == 1
-    assert receiver.state == "stale"
-    assert receiver.clock.anchors == 1
+    assert receiver.session_count == 2
+    assert receiver.state == "buffering"
+    assert receiver.clock.anchors == 2
 
 
 def test_status_reports_the_anchored_offset_and_local_heartbeat():
@@ -172,7 +171,7 @@ def test_publisher_rejects_a_frozen_controller_status(monkeypatch):
         set=lambda *args, **kwargs: True,
         eval=lambda *args: 1,
     )
-    publisher = LivePublisher(client, "channel", timeout=0.05)
+    publisher = LivePublisher(client, "channel")
     publisher.acquire()
     assert publisher.read_status()["state"] == "waiting"
     clock[0] = 3.0  # the remote value never moved, so the heartbeat is dead
