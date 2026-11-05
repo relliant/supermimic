@@ -188,8 +188,9 @@ def test_standing_profile_is_validated_and_default_matches_trained_pose(gains, t
     with pytest.raises(ValueError, match="standing_joint_position"):
         ControllerGains.load("data/g1_description/g1_29dof.xml", profile)
     profile.write_text(json.dumps({"policy_blend_seconds": 0}))
-    with pytest.raises(ValueError, match="policy_blend_seconds"):
-        ControllerGains.load("data/g1_description/g1_29dof.xml", profile)
+    assert ControllerGains.load(
+        "data/g1_description/g1_29dof.xml", profile,
+    ).policy_blend_seconds == 0
 
 
 def test_failed_thread_launch_does_not_leave_an_unjoinable_handle(gains, monkeypatch):

@@ -7,7 +7,7 @@ import threading
 import numpy as np
 import pytest
 
-from deployment.robot.gains import ControllerGains
+from deployment.robot.gains import ControllerGains, PreparationMode
 from deployment.robot.lifecycle import defer_sigint
 from deployment.robot.lowcmd import (
     CommandMailbox, LowCommandWriter, build_low_command,
@@ -59,22 +59,69 @@ def test_target_is_published_verbatim_with_no_clamping(gains, positions):
         assert message.motor_cmd[index].q == pytest.approx(positions[index])
 
 
-def test_gains_come_from_the_mjcf_when_the_profile_does_not_override(gains):
+def test_profile_uses_sonic_hip_pitch_gains_and_preserves_baseline_elsewhere(gains):
     from deployment.common.contract import robot_parameters
 
     parameters = robot_parameters(MJCF)
-    np.testing.assert_allclose(gains.kp, parameters["kp"])
-    np.testing.assert_allclose(gains.kd, parameters["kd"])
+    expected_kp = np.asarray(parameters["kp"], dtype=np.float64)
+    expected_kd = np.asarray(parameters["kd"], dtype=np.float64)
+    sonic_hip_kp = 99.098427782326
+    sonic_hip_kd = 6.308801853677
+    expected_kp[[0, 6]] = sonic_hip_kp
+    expected_kd[[0, 6]] = sonic_hip_kd
+    np.testing.assert_allclose(gains.kp, expected_kp)
+    np.testing.assert_allclose(gains.kd, expected_kd)
     np.testing.assert_allclose(gains.torque_limit, parameters["effort_limit"])
     np.testing.assert_allclose(gains.action_scale, parameters["action_scale"])
-    assert gains.imu_frame == "torso_as_pelvis"
-    assert gains.provenance["gain_overrides"] == []
+    assert gains.lowstate_base_imu == "lowstate_base_imu"
+    assert gains.preparation_mode is PreparationMode.MEASURED_Q_LINEAR
+    assert gains.provenance["gain_overrides"] == ["kd", "kp"]
+    assert gains.provenance["profile_migrations"] == []
 
 
 def test_profile_must_declare_torso_as_pelvis(tmp_path):
     profile = tmp_path / "bad.json"
-    profile.write_text('{"schema_version": 1, "imu_frame": "pelvis"}', encoding="utf-8")
-    with pytest.raises(ValueError, match="torso_as_pelvis"):
+    profile.write_text('{"schema_version": 1, "lowstate_base_imu": "pelvis"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="lowstate_base_imu"):
+        ControllerGains.load(MJCF, profile)
+
+
+def test_legacy_imu_aliases_report_migrations_and_conflicts(tmp_path):
+    profile = tmp_path / "legacy.json"
+    profile.write_text(
+        '{"imu_frame": "torso_as_pelvis", "sensor_to_pelvis_wxyz": [1, 0, 0, 0]}',
+        encoding="utf-8",
+    )
+    loaded = ControllerGains.load(MJCF, profile)
+    assert loaded.provenance["profile_migrations"] == [
+        {"from": "imu_frame", "to": "lowstate_base_imu"},
+        {"from": "torso_as_pelvis", "to": "lowstate_base_imu"},
+        {"from": "sensor_to_pelvis_wxyz", "to": "sensor_to_policy_base_wxyz"},
+    ]
+
+    profile.write_text(
+        '{"lowstate_base_imu": "torso_as_pelvis", "imu_frame": "torso_as_pelvis"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting profile keys"):
+        ControllerGains.load(MJCF, profile)
+
+
+def test_preparation_mode_is_finite_and_policy_blend_may_be_zero(tmp_path):
+    profile = tmp_path / "preparation.json"
+    profile.write_text(
+        '{"preparation_mode": "frozen_origin_smoothstep", "policy_blend_seconds": 0}',
+        encoding="utf-8",
+    )
+    loaded = ControllerGains.load(MJCF, profile)
+    assert loaded.preparation_mode is PreparationMode.FROZEN_ORIGIN_SMOOTHSTEP
+    assert loaded.policy_blend_seconds == 0
+
+    profile.write_text('{"preparation_mode": "unbounded"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="preparation_mode"):
+        ControllerGains.load(MJCF, profile)
+    profile.write_text('{"policy_blend_seconds": -0.1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="nonnegative"):
         ControllerGains.load(MJCF, profile)
 
 

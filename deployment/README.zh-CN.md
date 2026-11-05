@@ -112,8 +112,9 @@ python3 deployment/scripts/start_pico.py                 # 提示输入实际身
 
 机器人每次运行自动创建源码外目录 `../supermimic-runs/shadow-*` 或 `teleop-*`，
 包含 `launch.json` 命令/哈希、`controller.log`、`session.npz`、`session.json`，
-以及自己启动的 twin 对应 `twin.log` / `twin.json`。录制和最终 metrics 通常在正常退出时
-写入，强杀可能留下不完整结果。可用 `--output-root /已有父目录/runs` 修改输出根目录。
+以及自己启动的 twin 对应 `twin.log` / `twin.json`。保留的每个控制记录均来自同一周期内
+有界采集的实测状态、策略输入/action 和最终目标，不是异步重采样后重建。录制和最终
+metrics 通常在正常退出时写入，强杀可能留下不完整结果。可用 `--output-root /已有父目录/runs` 修改输出根目录。
 
 默认先起 twin，等待 HTTP/渲染就绪才启动控制器。8080 被占用会拒绝重复启动；
 确认是已有 twin 时显式加 `--reuse-twin`，或用 `--no-twin` 关闭默认 twin。
@@ -225,21 +226,20 @@ printf 'Shadow output: %s\n' "$SHADOW_DIRECTORY"
   --metrics "$SHADOW_DIRECTORY/shadow.json"
 ```
 
-新版启动顺序为 **PREPARING → STAND_HOLD → POLICY_BLEND → STANDING**：
+默认启动顺序为 **PREPARING → STAND_HOLD → STANDING**：
 
-1. `PREPARING`：实测启动关节角到固定站姿的五次平滑插值，默认 3 秒。
-   两端固定，不使用策略输出驱动这段过渡；启动前丢弃输出的模型预热是另一件事。
-2. `STAND_HOLD`：保持固定目标，**不会按时间自动切入策略**。
-   在 shadow 中目标被丢弃，吊挂真机不会执行这段站姿动作。
-   查看诊断后，在**控制器终端**输入 `s` + Enter，演练策略交接。
-   提前输入的 s 会被忽略，不排队；Pico A 不能确认站立。
-3. `POLICY_BLEND`：重置历史，默认用 2 秒成功推进时间从固定目标平滑交给策略。
-   推理失败或状态缺失时暂停进度，恢复后不因墙钟超时直接跳到完整策略目标。
-4. `STANDING/input_ready=true`：此时才开放 Pico。它只是软件就绪标记，
-   **不是脚底接触、实际站稳或平衡能力的测量结论**。
+1. `PREPARING`：每个 20 ms 控制周期都用**最新实测 q**与固定站姿目标做线性混合，
+   默认 3 秒。它不是冻结起点的轨迹，也不使用策略输出驱动这段过渡。
+2. `STAND_HOLD`：无限保持固定目标，**不会按时间自动切入策略**。
+   shadow 中目标被丢弃，不会执行真机动作。查看诊断后，在控制器终端输入
+   `s` + Enter 确认交接；提前输入会被忽略，Pico A 不能代替该确认。
+3. 默认 `policy_blend_seconds=0`，s 会在重置历史和 previous action 后直接交给
+   standing policy。只有显式配置非零值才增加 `POLICY_BLEND`，它不是默认路径。
+4. `STANDING/input_ready=true` 后才开放 Pico。s 与该软件标记都**不是脚底接触、
+   实际站稳、平衡能力或稳定性的测量结论**。
 
-没有交互终端时，不会自动确认 s。可在配置中设置 `standing_joint_position`；未指定时
-使用训练默认关节姿态。`policy_blend_seconds` 控制独立交接时长。
+真机无交互终端时不会自动确认 s。可设置 `standing_joint_position`；未指定时使用训练
+默认关节姿态。
 
 ### 4. PC 终端 C：启动 Pico producer（真机时复用同一命令）
 
@@ -333,9 +333,12 @@ producer 命令并按 A。首段只做低动态动作。
 python -m deployment.domain_probe --interface eth1 --domains 0-32
 ```
 
-稳态目标为 `q0 + action_scale * action`，无额外 `[-1,1]` 裁剪。
-准备/交接具有上述显式平滑过渡，HOLD 冻结参考但继续反馈推理。
-`--check` 的 OK/WARN/FAIL 报告只证明被检查的软件条件；出现 FAIL 返回非零。
+SDK2 lowstate IMU 的规范字段是 `imu_state`；迁移期仅通过兼容别名接收旧的 camel-case
+绑定。稳态策略目标为 `q0 + policy_action_scale * action`，无额外 `[-1,1]` 裁剪；
+SONIC 风格的真机 PD `kp`/`kd` 与训练策略 action scale 分开，不能用前者替换后者。
+准备阶段逐周期使用最新实测 q；默认 s 后直接接管，HOLD 冻结参考但继续反馈推理。
+`--check` 的 OK/WARN/FAIL 报告只证明被检查的软件条件；出现 FAIL 返回非零，
+s 与软件 `STANDING` 都不证明真机稳定。
 平滑启动与退出修复文件必须一起部署，并核对实际版本，不以旧进程的日志判断新版生效。
 
 ## 本地 Pico + MuJoCo 快速开始（不连接机器人）

@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import resource
 import sys
 import time
 
@@ -15,6 +16,9 @@ sys.path.insert(0, REPO)
 from isaaclab.app import add_launcher_args, launch_simulation
 
 from supermimic.tracking import add_swanlab_args, track_experiment
+
+from supermimic.train_config import LOG_COLUMNS, OBSERVATION_DIMS, validate_run
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--num_envs", type=int, default=4096)
@@ -35,16 +39,20 @@ parser.add_argument("--action_noise", type=float, default=0.1)
 parser.add_argument("--critic_epochs", type=int, default=5)
 parser.add_argument("--critic_minibatches", type=int, default=4)
 parser.add_argument("--no_critic", action="store_true")
-parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps before any update")
-parser.add_argument("--wm_only_iters", type=int, default=500, help="world-model-only iterations at the start")
+parser.add_argument("--observation-schema", choices=["paper93", "legacy99"], default="paper93",
+                    help="paper proprioception by default; legacy99 is explicit checkpoint compatibility")
 parser.add_argument("--lr_decay_iters", type=int, default=250_000)
 parser.add_argument("--ckpt_every", type=int, default=2000)
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--motion_dir", type=str, default=os.path.join(REPO, "data", "lafan1_g1"))
+parser.add_argument("--source-fps", type=float, default=30.0, help="source motion sampling rate; verify for each dataset")
+parser.add_argument("--reference-cache-device", default="cpu",
+                    help="body reference cache location: cpu, same, or cuda:N")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
-parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+parser.add_argument("--amp", type=str, default="none", choices=["none", "bf16"],
+                    help="none: FP32 tensors with TF32 matmuls (paper); bf16: optional mixed-precision variant")
 add_swanlab_args(parser)
 add_launcher_args(parser)
 args = parser.parse_args()
@@ -53,9 +61,10 @@ import torch
 import torch.nn as nn
 
 from supermimic.buffer import ReplayBuffer
+from supermimic.checkpoint import resolve_checkpoint_contract
 from supermimic.env import TrackingSim, make_sim
 from supermimic.kinematics import G1Kinematics
-from supermimic.mdp import CRITIC_EXTRA, INV_DIM, MDP, OBS_DIM, invariant_features, normalize_xi, unflatten_state
+from supermimic.mdp import CRITIC_EXTRA, INV_DIM, MDP, invariant_features, normalize_xi, unflatten_state
 from supermimic.motion import MotionLib
 import supermimic.networks as networks
 from supermimic.networks import Critic, Policy, WorldModel
@@ -66,13 +75,62 @@ torch.backends.cudnn.allow_tf32 = True
 torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
+resume_ck = None
+resume_iteration, step_acc = 0, 0.0
+if args.resume:
+    resume_ck = torch.load(args.resume, map_location="cpu", weights_only=True)
+    contract = resolve_checkpoint_contract(resume_ck)
+    if contract.schema != args.observation_schema:
+        raise ValueError(f"Resume checkpoint uses {contract.schema}, requested {args.observation_schema}. "
+                         "A paper93 policy must be trained from scratch; use --observation-schema legacy99 "
+                         "only to continue the legacy policy without converting its weights.")
+    if (contract.hist, contract.goal_frames) != (args.hist, args.goal_frames):
+        raise ValueError("Resume checkpoint history/goal dimensions do not match the requested configuration")
+    resume_iteration = int(resume_ck["iteration"])
+    step_acc = float(resume_ck.get("step_acc", 0.0))
+args.observation_dim = OBSERVATION_DIMS[args.observation_schema]
+args.log_dir, log_path = validate_run(args, resume_iteration, step_acc)
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
+args_path = os.path.join(args.log_dir, "args.json" if not args.resume or not os.path.exists(os.path.join(args.log_dir, "args.json"))
+                         else f"args_resume_{resume_iteration:06d}.json")
+with open(args_path, "x") as stream:
+    json.dump(vars(args), stream, indent=2)
 
 kin = G1Kinematics(dev)
-motion = MotionLib.from_dir(args.motion_dir, kin, dev)
-mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
+motion_load_started = time.time()
+motion = MotionLib.from_dir(args.motion_dir, kin, dev, src_fps=args.source_fps,
+                            reference_cache_device=args.reference_cache_device)
+
+
+def report_memory(stage: str) -> None:
+    """Emit lightweight process/cgroup and CUDA peak diagnostics to stdout."""
+    cgroup_current = None
+    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            with open(path) as stream:
+                cgroup_current = int(stream.read().strip())
+            break
+        except (OSError, ValueError):
+            pass
+    payload = {
+        "stage": stage,
+        "rss_max_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024,
+        "cgroup_current_bytes": cgroup_current,
+        "cuda_max_allocated_bytes": torch.cuda.max_memory_allocated(),
+        "cuda_max_reserved_bytes": torch.cuda.max_memory_reserved(),
+    }
+    print("[resources] " + json.dumps(payload, separators=(",", ":")), flush=True)
+
+
+print(f"Motion library loaded in {time.time() - motion_load_started:.1f}s", flush=True)
+report_memory("motion_loaded")
+mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev), observation_schema=args.observation_schema)
+OBS_DIM = mdp.obs_dim
+if OBS_DIM != args.observation_dim:
+    raise ValueError(f"Observation schema {args.observation_schema} produced unexpected dimension {OBS_DIM}")
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
+if not bool(((motion.clip_len - 1) >= HZ).any()):
+    raise ValueError(f"No motion has at least {HZ} transitions for the imagination horizon")
 GOAL_DIM = 73 * K
 CRITIC_IN = INV_DIM + CRITIC_EXTRA + GOAL_DIM
 
@@ -82,12 +140,14 @@ critic = Critic(CRITIC_IN).to(dev)
 opt_wm = torch.optim.Adam(wm.parameters(), lr=args.lr)
 opt_pi = torch.optim.Adam(pi.parameters(), lr=args.lr, betas=(0.9, 0.95))
 opt_v = torch.optim.Adam(critic.parameters(), lr=args.lr)
-start_it, wall_offset, sim_steps = 0, 0.0, 0
-if args.resume:
-    ck = torch.load(args.resume, map_location=dev)
+start_it, wall_offset, sim_steps, policy_updates = 0, 0.0, 0, 0
+if resume_ck is not None:
+    ck = resume_ck
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck["pi"]), critic.load_state_dict(ck["critic"])
     opt_wm.load_state_dict(ck["opt_wm"]), opt_pi.load_state_dict(ck["opt_pi"]), opt_v.load_state_dict(ck["opt_v"])
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
+    policy_updates = ck.get("policy_updates", 0)
+    del ck, resume_ck
 
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
@@ -120,12 +180,12 @@ def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
     return S1, a, o_hist, f1, motion.goal(f1, K)
 
 
-def _reward_term(S, f, a, a_prev):
-    return mdp.reward(S, f, a, a_prev), mdp.soft_termination(S, f)
+def _reward_term(S, f, a, a_prev, reference):
+    return mdp.reward(S, f, a, a_prev, reference=reference), mdp.soft_termination(S, f)
 
 
-def _critic_input(S, f, xi_n, g):
-    return torch.cat((mdp.critic_features(S, f, xi_n), g), -1)
+def _critic_input(S, f, xi_n, g, reference_positions):
+    return torch.cat((mdp.critic_features(S, f, xi_n, reference_positions), g), -1)
 
 
 wm_rollout = torch.compile(_wm_rollout)
@@ -161,13 +221,18 @@ def wm_update():
 
 def sample_valid_starts(B: int):
     starts, hists, n = [], [], 0
-    while n < B:
+    for _ in range(100):
+        if n >= B:
+            break
         s, h = buffer.sample_starts(2 * B, Hh)
         f = s["f"]
         ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
         idx = ok.nonzero(as_tuple=False).squeeze(-1)[: B - n]
         starts.append({k: v[idx] for k, v in s.items()}), hists.append({k: v[idx] for k, v in h.items()})
         n += len(idx)
+    if n < B:
+        raise RuntimeError(f"Could only sample {n}/{B} imagination starts from {buffer.size} replay steps "
+                           f"with {HZ} reference transitions remaining; check motion lengths and horizon")
     cat = lambda ds: {k: torch.cat([d[k] for d in ds]) for k in ds[0]}  # noqa: E731
     return cat(starts), cat(hists)
 
@@ -191,6 +256,16 @@ def policy_update():
     g0 = motion.goal(f, K)
     g = g0
     S0 = S
+    # Prepare references eagerly, outside torch.compile. With a critic, one H+1 query is
+    # reused by H rewards, the differentiable terminal bootstrap, and all critic inputs.
+    with torch.no_grad():
+        if args.no_critic:
+            reference = motion.body_reference(f.unsqueeze(0) + torch.arange(1, HZ + 1, device=dev).unsqueeze(1))
+            critic_reference_positions = None
+        else:
+            reference_all = motion.body_reference(f.unsqueeze(0) + torch.arange(HZ + 1, device=dev).unsqueeze(1))
+            reference = tuple(x[1:] for x in reference_all)
+            critic_reference_positions = reference_all[0]
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
     for t in range(HZ):
         Aps.append(a_prev)
@@ -199,7 +274,8 @@ def policy_update():
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
     f_all = flat(Fs)
-    r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+    reward_reference = tuple(x.flatten(0, 1) for x in reference)
+    r, d = reward_term(S_all, f_all, flat(As), flat(Aps), reward_reference)
     r, d = r.view(HZ, B), d.view(HZ, B)
     alive = torch.cumprod(1 - d, 0)  # c_{t+1}
     c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
@@ -209,7 +285,9 @@ def policy_update():
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
     if not args.no_critic:
-        J = J + (args.gamma**HZ) * c * critic(_critic_input(S, f, xi_n, g))
+        J = J + (args.gamma**HZ) * c * critic(
+            critic_input_c(S, f, xi_n, g, critic_reference_positions[-1])
+        )
     loss = -J.mean()
     if PROFILE:
         torch.cuda.synchronize(); tq1 = time.time()
@@ -231,7 +309,8 @@ def policy_update():
             f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
             g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
             xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-            X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
+            ref_p_c = critic_reference_positions.flatten(0, 1)
+            X = critic_input_c(S_c, f_c, xi_c, g_c, ref_p_c).view(HZ + 1, B, -1)
         critic.norm.update(X)
         with torch.no_grad():
             V = critic(X)
@@ -293,16 +372,16 @@ with track_experiment(args, log_dir=args.log_dir, job_type="training") as tracki
                 stats["done"].append(out["done"].float().sum())
 
     stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
-    if start_it == 0:
-        collect(args.warmup_steps, stats)
-    log_columns = ("iteration", "wall_h", "sim_steps", "wm_loss", "wm_err8", "pi_loss", "v_loss", "imag_rew",
-                   "pi_gradnorm", "imag_survival", "sim_rew", "ep_len", "ep_ret_norm", "term_frac", "it_per_s", "lr")
-    log_f = open(os.path.join(args.log_dir, "train_log.csv"), "a")
-    if start_it == 0:
-        log_f.write(",".join(log_columns) + "\n")
+    log_f = open(log_path, "a")
+    if log_f.tell() == 0:
+        log_f.write(",".join(LOG_COLUMNS) + "\n")
+    updates_ready = False
+    print(f"Observation {args.observation_schema} ({OBS_DIM}D), precision {args.amp}; "
+          f"collecting until replay has {args.wm_window} steps, then joint updates", flush=True)
     t_start = time.time() - wall_offset
     t_log = time.time()
-    step_acc = 0.0
+    # Resumes restore scheduling phase, but the intentionally uncheckpointed replay must refill; those
+    # collection-only rounds remain part of the requested total iteration count.
     agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
     for it in range(start_it, args.iterations):
         lr = lr_at(it)
@@ -312,35 +391,42 @@ with track_experiment(args, log_dir=args.log_dir, job_type="training") as tracki
         step_acc += 1.0 / args.utd
         n = int(step_acc)
         step_acc -= n
-        prof = PROFILE and it % 20 == 0 and it > args.wm_only_iters + 5
+        prof = PROFILE and it % 20 == 0 and updates_ready
         if prof:
             torch.cuda.synchronize(); tp0 = time.time()
         collect(n, stats)
         if prof:
             torch.cuda.synchronize(); tp1 = time.time()
-        for _ in range(args.wm_batches):
-            l, e8 = wm_update()
-        if prof:
-            torch.cuda.synchronize(); tp2 = time.time()
-        agg["wm"].append(l), agg["wm8"].append(e8)
-        if it >= args.wm_only_iters:
+        ready = buffer.can_sample_windows(args.wm_window)
+        if ready and not updates_ready:
+            print(f"Replay ready at iteration {it + 1} ({buffer.size} steps): starting WM and policy/critic together", flush=True)
+        updates_ready = ready
+        if updates_ready:
+            for _ in range(args.wm_batches):
+                l, e8 = wm_update()
+            if prof:
+                torch.cuda.synchronize(); tp2 = time.time()
+            agg["wm"].append(l), agg["wm8"].append(e8)
             pl, vl, ir, gn, surv = policy_update()
+            if bool(torch.isfinite(gn)):
+                policy_updates += 1
             if prof:
                 torch.cuda.synchronize(); tp3 = time.time()
                 print(f"[prof] collect {1e3*(tp1-tp0):.0f} ms ({n} steps) | wm {1e3*(tp2-tp1):.0f} ms | policy+critic {1e3*(tp3-tp2):.0f} ms", flush=True)
             agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
         if (it + 1) % args.log_every == 0:
-            mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
+            mean = lambda x: float(sum(float(v) for v in x) / len(x)) if x else float("nan")  # noqa: E731
             ips = args.log_every / (time.time() - t_log)
             t_log = time.time()
             wall_h = (time.time() - t_start) / 3600
             term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
             row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
-                   mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
+                   mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean(stats["ep_len"]), mean(stats["ep_ret"]), term_frac, ips, lr,
+                   buffer.size, int(updates_ready), policy_updates]  # fmt: skip
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
             if tracking_run is not None:
-                tracking_run.log({f"train/{name}": value for name, value in zip(log_columns, row)}, step=it + 1)
+                tracking_run.log({f"train/{name}": value for name, value in zip(LOG_COLUMNS, row)}, step=it + 1)
             print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
                   f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s", flush=True)  # fmt: skip
             stats = {k: [] for k in stats}
@@ -349,11 +435,14 @@ with track_experiment(args, log_dir=args.log_dir, job_type="training") as tracki
             ck = {"wm": wm.state_dict(), "pi": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
                   "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
                   "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
-                  "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
+                  "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), "observation_schema": args.observation_schema,
+                  "observation_dim": OBS_DIM, "policy_updates": policy_updates, "step_acc": step_acc}  # fmt: skip
             last = os.path.join(args.log_dir, "last.pt")
             torch.save(ck, last + ".tmp")
             os.replace(last + ".tmp", last)
-            small = {k: ck[k] for k in ("pi", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
+            small = {k: ck[k] for k in ("pi", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at",
+                                      "observation_schema", "observation_dim", "policy_updates", "step_acc")}
             path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
             torch.save(small, path + ".tmp")
             os.replace(path + ".tmp", path)
+            report_memory(f"checkpoint_{it + 1}")

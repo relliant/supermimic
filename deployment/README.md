@@ -118,8 +118,10 @@ connectivity, then replaces itself with the producer.
 Robot runs go to `../supermimic-runs/shadow-*` or `teleop-*` by default (outside
 source), with `launch.json` commands/hashes, `controller.log`, `session.npz`,
 `session.json`, and owned-twin `twin.log`/`twin.json`. Final metrics/recordings
-are written on normal program exit; abruptly killed processes may leave partial
-results. Use `--output-root /existing/parent/runs` to choose a different root.
+are written on normal program exit; each retained control row is captured from
+one bounded same-cycle record (measured state, policy inputs/action and final
+target), rather than reconstructed by asynchronous resampling. Abruptly killed
+processes may leave partial results. Use `--output-root /existing/parent/runs` to choose a different root.
 The launcher waits for an owned twin's HTTP/render readiness before starting
 the controller. If 8080 is occupied it refuses to start; use `--reuse-twin` only
 to reuse a known existing twin, or `--no-twin` to disable the default twin.
@@ -220,18 +222,21 @@ printf 'Shadow output: %s\n' "$SHADOW_DIRECTORY"
   --metrics "$SHADOW_DIRECTORY/shadow.json"
 ```
 
-Startup is **PREPARING -> STAND_HOLD -> POLICY_BLEND -> STANDING**:
+Startup is **PREPARING -> STAND_HOLD -> STANDING** by default:
 
-- `PREPARING`: quintic interpolation from measured joints to a frozen standing
-  target, default 3 s; no policy output drives this transition.
-- `STAND_HOLD`: hold that target indefinitely. In shadow the target is discarded,
-  not physically executed. Inspect the diagnostics, then type **s + Enter in
-  this controller terminal** to rehearse the handover. An early s is ignored.
-- `POLICY_BLEND`: initialize history and quintic-blend into policy output,
-  default 2 s of successful progression; inference/state failures pause progress.
-- `STANDING/input_ready=true`: only now is Pico allowed. This label is software
-  readiness, **not a contact or balance measurement**. Headless/no-terminal runs
-  never automatically confirm s. Pico A cannot confirm standing.
+- `PREPARING`: on every 20 ms control cycle, linearly mix the newest measured
+  joint position with the fixed standing target, default 3 s. This measured-q
+  preparation is not a frozen-origin trajectory, and no policy output drives it.
+- `STAND_HOLD`: hold the fixed target indefinitely. In shadow the target is
+  discarded, not physically executed. Inspect the diagnostics, then type
+  **s + Enter in this controller terminal** to confirm the handover. An early s
+  is ignored; Pico A cannot provide this confirmation.
+- The default `policy_blend_seconds=0` makes s a direct standing-policy takeover
+  after history/previous-action reset. A nonzero configured value adds the
+  optional `POLICY_BLEND` phase; it is not the default.
+- `STANDING/input_ready=true`: only now is Pico allowed. Neither s nor this label
+  is a contact, balance, or stability measurement. Headless/no-terminal hardware
+  runs never automatically confirm s.
 
 ### 4. PC terminal C: Pico producer (also used for the live run)
 
@@ -296,10 +301,12 @@ printf 'Live recording: %s\n' "$TELEOP_DIRECTORY"
 ```
 
 **Launching teleop authorizes ownership release and motor enable immediately.**
-It moves toward the fixed standing target before s or Pico A. At `STAND_HOLD`,
-verify measured pose and support; do not type s if motion/loads are abnormal.
-After s, verify the policy handover and actual standing before restarting the PC
-producer from step 4 and pressing A. Start with low-dynamics motions.
+It moves toward the fixed standing target before s or Pico A, using the current
+measured q on every preparation cycle. At `STAND_HOLD`, verify measured pose and
+support; do not type s if motion/loads are abnormal. With the default zero blend,
+s directly hands control to the standing policy. This operator confirmation is
+not a stability claim. Verify the resulting physical behavior before restarting
+the PC producer from step 4 and pressing A. Start with low-dynamics motions.
 
 ### 6. Stop and known boundaries
 
@@ -360,16 +367,19 @@ python -m deployment.teleop_g1 --mode teleop --interface eth1 \
 
 The twin subscribes to `rt/lowstate` (and read-only `rt/lowcmd` for the orange
 ghost), drives MuJoCo with `mj_forward` only, and exposes no control route. The
-controller quintic-interpolates to a fixed standing pose with no policy output,
-waits at `STAND_HOLD` for **s + Enter**, then blends into standing-policy control
-and opens Pico input. It otherwise publishes
-`q0 + action_scale * action` unchanged. It keeps the policy
-running while paused (HOLD), and treats `deployment/robot/safety.py` purely as a
-diagnostic source. `--mode teleop` is itself the authorization to take control
-ownership and enable the motors, including fixed-pose preparation before s/A.
-`STANDING/input_ready` is not physical balance verification. `--check` on either entry point prints a
-three-state readiness report (`OK`/`WARN`/`FAIL`) and exits non-zero only on a
-failure.
+canonical SDK2 lowstate IMU member is `imu_state`; older camel-case bindings are
+accepted only through the compatibility alias during migration. The controller
+uses the newest measured q on each preparation cycle, waits at `STAND_HOLD` for
+**s + Enter**, then by default takes over directly with standing-policy control
+and opens Pico input. A nonzero policy blend is optional, not the default.
+Steady policy targets remain `q0 + policy_action_scale * action`; the SONIC-style
+hardware PD `kp`/`kd` profile is separate and does not replace the trained policy
+scale. The policy keeps running while paused (HOLD), and
+`deployment/robot/safety.py` remains diagnostic-only. `--mode teleop` itself
+authorizes ownership takeover and motor enable, including preparation before
+s/A. Neither s nor `STANDING/input_ready` verifies physical stability. `--check`
+on either entry point prints a three-state readiness report (`OK`/`WARN`/`FAIL`)
+and exits non-zero only on a failure.
 
 Deploy the fixed-pose and interrupt-safe shutdown files together and verify the
 runtime version record before use. Ctrl-C requests writer

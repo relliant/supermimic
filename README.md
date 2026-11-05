@@ -15,8 +15,9 @@ Author: **Chong Zhang** (ETH Zurich). License: [MIT](LICENSE).
 
 > **One G1 motion tracker for all 40 LAFAN1 clips, trained in only ~1.5 GPU-hours**
 > (1.47 h on a single RTX PRO 6000): evaluation return **0.829** with **0/40 failed clips**.
-> For scale, the paper's PPO-in-simulator baseline does not reach return 0.82 within 18 h on up to
-> 8 GPUs.
+> These historical results and the existing deployment artifact use the earlier explicit `legacy99`
+> observation schema; new training defaults to the paper's 93-dimensional observation. For scale,
+> the paper's PPO-in-simulator baseline does not reach return 0.82 within 18 h on up to 8 GPUs.
 
 ![SuperMimic G1 tracking LAFAN1 motions](results/supermimic_lafan1_highlight.gif)
 
@@ -170,13 +171,22 @@ docker exec supermimic python tools/test_env.py
 ## Usage
 
 ```bash
+# For a direct run, identify both the motion tree and its verified source sampling rate.
+.venv/bin/python supermimic/train.py --log_dir logs/lafan1_main \
+  --motion_dir data/lafan1_g1 --source-fps 30
+
 CPUS=0-23 ./run_train.sh lafan1_main          # training in tmux session 'lafan1_main' (optional CPU pinning)
 docker exec -it supermimic tmux attach -t lafan1_main
-docker exec supermimic tmux new -d -s eval_main "cd /workspace/supermimic && python supermimic/evaluate.py --run_dir logs/lafan1_main --watch"
+docker exec supermimic tmux new -d -s eval_main "cd /workspace/supermimic && python supermimic/evaluate.py --run_dir logs/lafan1_main --watch --motion_dir data/lafan1_g1"
 docker exec supermimic python tools/plot.py logs/lafan1_main --out results/success_curve.png
-docker exec supermimic python supermimic/evaluate.py --run_dir logs/lafan1_main --ckpt logs/lafan1_main/ckpt_014000.pt --record traj.npz
+docker exec supermimic python supermimic/evaluate.py --run_dir logs/lafan1_main --ckpt logs/lafan1_main/ckpt_014000.pt --motion_dir data/lafan1_g1 --record traj.npz
 docker exec supermimic python tools/render.py traj.npz out.mp4 --clips dance2_subject1 --seconds 10
 ```
+
+Pass `--motion_dir` explicitly when using another dataset layout; the program does not infer the
+motion dataset or its provenance from a checkpoint. Training also accepts explicit `--source-fps 30`.
+Deployment tools spell the analogous option `--src-fps 30`; verify it for the selected source rather
+than treating a directory name as proof of provenance or sampling rate.
 
 The first iterations are slow while `torch.compile` builds its kernels (cached in `.cache/`).
 Checkpoints are written every 2000 iterations to `logs/<run>/`; the eval watcher scores each on all
@@ -233,8 +243,9 @@ The evaluation watcher only uploads newly evaluated checkpoints, not rows alread
 
 ## Result (LAFAN1, 40 clips, one RTX PRO 6000 Blackwell)
 
-Evaluation return 0.824 at 1.24 h of training (paper: 0.82 at 1.2 h on an H100) and 0.829 with
-**0/40 failed clips** at 1.47 h (iteration 14000).
+Historical `legacy99` run: evaluation return 0.824 at 1.24 h of training (paper: 0.82 at 1.2 h on
+an H100) and 0.829 with **0/40 failed clips** at 1.47 h (iteration 14000). These numbers are not a
+reported result for the new default `paper93` schema.
 
 ![success curve](results/success_curve.png)
 
@@ -245,8 +256,9 @@ Evaluation return 0.824 at 1.24 h of training (paper: 0.82 at 1.2 h on an H100) 
 * Reference library: 30 -> 50 Hz resampling, finite-difference velocities, FK of 14 tracked bodies,
   1 s bins — `supermimic/motion.py`, differentiable torch FK `supermimic/kinematics.py`
   (matches the simulator's link poses/velocities to 1e-6).
-* MDP (App. A): observation (q−q0, q̇, IMU ω, projected gravity, a_{t−1}; 10-frame history; Table A.1
-  noise), K=10 future reference frames as the goal, BeyondMimic tracking reward without the
+* MDP (App. A): default `paper93` observation (q−q0, q̇, IMU ω, projected gravity, a_{t−1};
+  10-frame history = 930 values; Table A.1 noise), with `legacy99` available explicitly for old
+  checkpoints; K=10 future reference frames as the goal, BeyondMimic tracking reward without the
   self-collision term and joint-limit weight −2, termination |e_z|>0.25 m or e_tilt>0.8, sim context
   ξ = (friction U[0.3,1.2], joint offsets U[±0.01], torso CoM offset) — `supermimic/mdp.py`.
 * Simulator wrapper with return-based reset sampling (50% uniform / 40% softmax(−25 G_b/G_max) /
@@ -261,7 +273,8 @@ Evaluation return 0.824 at 1.24 h of training (paper: 0.82 at 1.2 h on an H100) 
 * Hyperparameters as Table A.5: 4096 envs, buffer 1000 steps/env, action noise N(0, 0.1²),
   UTD 0.4 (2.5 vectorized sim steps per iteration), 10 WM batches of 2048 windows per iteration,
   4096 imagined rollouts, Adam lr 2e-4 (policy β=(0.9,0.95)), cosine decay to 0.03× over 250k
-  iterations, grad clip 1.0 (+ element-wise 0.1 for the policy), γ=0.99.
+  iterations within a formal 320k-iteration run, grad clip 1.0 (+ element-wise 0.1 for the policy),
+  γ=0.99.
 * Evaluation (App. F.1): each clip once from its first frame, friction 1.0, no DR/noise,
   deterministic policy; failure = training termination — `supermimic/evaluate.py`.
 
@@ -269,15 +282,15 @@ Evaluation return 0.824 at 1.24 h of training (paper: 0.82 at 1.2 h on an H100) 
 
 * **Self-collisions disabled** in the simulator (speed); robot–ground contacts use the URDF's
   convex mesh hulls and foot spheres.
-* **bf16 autocast for MLP matmuls** (paper: TF32). On this RTX PRO 6000 it is 24 % faster; all
-  state integration, FK and rewards stay fp32.
+* The default is FP32 with TF32 CUDA matmuls, matching the paper. Optional `--amp bf16` applies bf16
+  autocast to MLP matmuls while state integration, FK and rewards remain fp32.
 * Reward, observation and termination heads are **analytic** (allowed by §3.2); termination in
   imagination is a sigmoid-softened version of the hard thresholds.
-* The policy observation additionally contains the reference root orientation relative to the
-  robot root (6D), i.e. BeyondMimic's `motion_anchor_ori_b` — IMU-observable; no global position.
-* 500 world-model-only warm-up iterations before policy updates start.
-* Torso-CoM and friction are randomized once per environment at start-up (BeyondMimic's
-  start-up events); joint offsets are resampled every episode. Episodes time out after 10 s or at
+* `paper93` is the default observation schema. `legacy99` additionally appends the 6D reference root
+  orientation and exists for old checkpoints and the current schema-v1 deployment artifact.
+* Joint world-model/policy/critic updates start as soon as replay contains at least the 8-step
+  world-model window; there is no separate 64-step collection or 500-iteration WM-only phase.
+* Torso-CoM, friction and joint offsets are resampled per episode. Episodes time out after 10 s or at
   the clip end (bootstrapped, not terminal).
 * Do not run under a virtual-memory `ulimit -v`: Isaac Lab + Warp reserve ~430 GB of *virtual*
   address space (CUDA VA reservations; RSS ~3 GB) and Warp's CUDA-graph capture needs its mempool,

@@ -164,7 +164,7 @@ def test_policy_check_exercises_inference_and_rejects_bad_results(monkeypatch, f
 
 
 @pytest.mark.parametrize("profile, error", [
-    ({"imu_frame": "pelvis"}, "imu_frame"),
+    ({"imu_frame": "pelvis"}, "lowstate_base_imu"),
     ({"kp": [1.0]}, "exactly 29"),
     ({"policy_sha256": "0" * 64}, "policy_sha256 mismatch"),
 ])

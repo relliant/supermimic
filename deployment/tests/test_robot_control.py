@@ -7,10 +7,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from deployment.common.contract import ACTION_DIM
 from deployment.robot.control import (
     PHASE_HOLD, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING, PHASE_WAITING, PHASE_STANDING,
-    PHASE_STAND_HOLD, PHASE_POLICY_BLEND, smooth_fraction, OperatorStopWatcher,
-    RobotAdapter, TeleopController, build_publish_target, take_ownership, warmup_standing_policy,
+    PHASE_STAND_HOLD, PHASE_POLICY_BLEND, PHASE_POLICY_DIRECT_PENDING,
+    smooth_fraction, OperatorStopWatcher,
+    RobotAdapter, RunRecorder, TeleopController, build_publish_target, take_ownership,
+    warmup_standing_policy,
 )
 from deployment.robot.gains import ControllerGains
 from deployment.robot.lowcmd import CommandMailbox
@@ -27,7 +30,14 @@ CONTROLLER_ID = "controller-id"
 
 @pytest.fixture(scope="module")
 def gains() -> ControllerGains:
-    return ControllerGains.load(MJCF, PROFILE)
+    from dataclasses import replace
+
+    from deployment.robot.gains import PreparationMode
+
+    # Legacy state-machine tests explicitly exercise the frozen preparation and finite blend.
+    return replace(ControllerGains.load(MJCF, PROFILE),
+                   preparation_mode=PreparationMode.FROZEN_ORIGIN_SMOOTHSTEP,
+                   policy_blend_seconds=2.0)
 
 
 class FakePolicy:
@@ -369,6 +379,99 @@ def test_standing_policy_blends_only_after_local_confirmation(gains):
     built.advance(None, dt=gains.policy_blend_seconds)
     assert built.controller.phase == PHASE_STANDING and built.controller.input_ready
     np.testing.assert_allclose(built.targets[-1], gains.default_joint_position + gains.action_scale * 0.4)
+
+
+def test_measured_q_preparation_uses_latest_measurement_each_tick(gains):
+    from dataclasses import replace
+
+    configured = replace(gains, preparation_mode="measured_q_linear", preparation_seconds=0.06)
+    state = FakeState(position=np.zeros(JOINT_COUNT))
+    built = Harness(configured, state=state, skip_startup=False)
+    built.advance(None)
+    first = built.targets[-1].copy()
+    state.position[:] = 0.6
+    built.advance(None)
+    second = built.targets[-1].copy()
+    np.testing.assert_allclose(first, configured.standing_joint_position / 3, atol=1e-7)
+    np.testing.assert_allclose(
+        second, (1 / 3) * 0.6 + (2 / 3) * configured.standing_joint_position, atol=1e-7)
+    assert built.adapter.ramp_fraction == pytest.approx(2 / 3)
+
+
+def test_zero_duration_handover_is_direct_with_zero_previous_action(gains):
+    from dataclasses import replace
+
+    configured = replace(gains, policy_blend_seconds=0.0)
+    policy = FakePolicy(np.full(JOINT_COUNT, 0.4))
+    built = Harness(configured, policy=policy, skip_startup=False)
+    built.advance(None)
+    built.advance(None, dt=configured.preparation_seconds + 0.01)
+    assert built.controller.confirm_standing()
+    assert built.adapter.mode == "policy"
+    assert built.controller.phase == PHASE_POLICY_DIRECT_PENDING
+    built.advance(None)
+    np.testing.assert_allclose(
+        policy.histories[0][-1, 64:64 + ACTION_DIM], 0.0, atol=0.0,
+    )
+    np.testing.assert_allclose(
+        built.targets[-1], configured.default_joint_position + configured.action_scale * 0.4,
+    )
+    np.testing.assert_allclose(built.adapter.previous_action, 0.4)
+
+
+@pytest.mark.parametrize("failure", ["missing", "nonfinite"])
+def test_zero_duration_handover_stays_pending_until_success(gains, failure):
+    from dataclasses import replace
+
+    configured = replace(gains, policy_blend_seconds=0.0)
+    policy = FakePolicy(non_finite=failure == "nonfinite")
+    built = Harness(configured, policy=policy, skip_startup=False)
+    built.advance(None)
+    built.advance(None, dt=configured.preparation_seconds + 0.01)
+    assert built.controller.confirm_standing()
+    supplier = built.adapter.snapshot_supplier
+    if failure == "missing":
+        built.adapter.snapshot_supplier = lambda: None
+    assert built.advance(None) == PHASE_POLICY_DIRECT_PENDING
+    assert not built.controller.input_ready
+    assert "awaiting first valid policy target" in built.controller.startup_status()["criterion"]
+    policy.non_finite = False
+    built.adapter.snapshot_supplier = supplier
+    assert built.advance(None) == PHASE_STANDING
+    assert built.controller.input_ready
+
+
+def test_same_cycle_recorder_is_bounded_immutable_and_replayable(gains, tmp_path):
+    policy = FakePolicy(np.linspace(-0.2, 0.2, JOINT_COUNT))
+    recorder = RunRecorder(max_samples=2)
+    built = Harness(gains, policy=policy, recorder=recorder)
+    packet = start_packet()
+    built.advance(packet.encode())
+    built.adapter.mode = "policy"
+    built.frame(packet)
+    recorded_q = recorder.samples[-1]["joint_position"].copy()
+    built.state.position[:] = 9.0
+    built.frame(packet)
+    built.frame(packet)
+    assert len(recorder.samples) == 2 and recorder.dropped_samples == 1
+    np.testing.assert_array_equal(recorder.samples[0]["joint_position"], recorded_q)
+    assert not recorder.samples[0]["history"].flags.writeable
+    sample = recorder.samples[0]
+    replay = policy.action
+    np.testing.assert_allclose(sample["raw_action"], replay)
+    np.testing.assert_allclose(
+        sample["unblended_target"], gains.default_joint_position + gains.action_scale * replay,
+    )
+    path = tmp_path / "ticks.npz"
+    recorder.save(path)
+    with np.load(path, allow_pickle=False) as data:
+        assert data["schema"].item() == RunRecorder.SCHEMA
+        assert data["inference_valid"].tolist() == [True, True]
+        assert data["phase"].dtype == np.int8
+        assert data["phases"][data["phase"][0]] == PHASE_PREPARING
+        assert np.all(data["time"] >= 0) and np.max(data["time"]) < 1.0
+        assert data["mode"].tolist() == ["policy", "policy"]
+        assert data["dropped_samples"].item() == 1
 
 
 def test_first_pico_session_does_not_require_matching_the_hanging_pose(gains):

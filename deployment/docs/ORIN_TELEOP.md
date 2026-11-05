@@ -633,9 +633,11 @@ target, then `STAND_HOLD` keeps that target indefinitely. Neither stage executes
 policy outputs (discarded startup warmup is separate). Type **s + Enter in the
 controller terminal** only after checking measured joint error, velocity, body
 orientation and physical support. A confirmation issued before `STAND_HOLD` is
-ignored, not queued. `POLICY_BLEND` then hands over to feedback inference; only
-its successful completion sets `STANDING/input_ready=true` and opens Pico input.
-No terminal means no implicit confirmation. In shadow all targets are discarded;
+ignored, not queued. With the default zero blend, s resets policy state and
+hands over directly; a configured positive blend inserts `POLICY_BLEND`. A valid
+policy cycle sets `STANDING/input_ready=true` and opens Pico input. Neither s nor
+that phase is a stability verdict. No terminal means no implicit confirmation.
+In shadow all targets are discarded;
 the real robot does not follow the fixed ramp or prove balance. Before confirmation
 `policy_steps=0`; afterward no-input standing policy steps increase. `--seconds` bounds
 the controller even with no input. For unattended **shadow-only** smoke checks,
@@ -656,34 +658,38 @@ kill timeout for live teleop. Start the controller before the producer.
 Starting with `--mode teleop` **is** the authorization to take control ownership
 and enable the motors; there is no ARM or PLAY prompt. The startup sequence is:
 
-1. Wait for one CRC-valid `rt/lowstate` frame (10 s budget). Run ten discarded
-   full standing-policy ticks (observation, history, goals and ONNX), before
-   requesting ownership or acquiring the Redis lease. This warms lazy torch
-   kernels as well as ORT; an ONNX-only preflight is insufficient. No publisher
-   or motor writer exists during this warmup. Read measured state again afterward.
+1. Wait for one CRC-valid `rt/lowstate` frame (10 s budget). The canonical SDK2
+   IMU member is `imu_state`; the decoder's legacy camel-case alias exists only
+   for binding migration and supplies the same torso quaternion/gyro semantics.
+   Run ten discarded full standing-policy ticks (observation, history, goals and
+   ONNX), before requesting ownership or acquiring the Redis lease. This warms
+   lazy torch kernels as well as ORT; an ONNX-only preflight is insufficient. No
+   publisher or motor writer exists during warmup. Read measured state afterward.
 2. `MotionSwitcherClient`: `SetTimeout(3.0)`, `Init()`, `CheckMode()`. If a stock
    controller is active it is released and `CheckMode()` is re-checked; a failure
    at either step aborts with an error. Release is not transactional: an error
    after a successful release does not automatically restore the vendor mode.
 3. Create the `rt/lowcmd` publisher and start the 500 Hz writer, initially holding
    the measured pose.
-4. Over `preparation_seconds` (default 3 s), interpolate from the initial measured
-   joints to frozen `standing_joint_position` (trained default if omitted).
-   Use `alpha=10*s^3-15*s^4+6*s^5`, `s=clamp(elapsed/duration,0,1)`.
-   Both endpoints stay fixed; no policy output enters this command path.
+4. Over `preparation_seconds` (default 3 s), form each 20 ms command from the
+   **newest measured q** and fixed `standing_joint_position`:
+   `q_cmd=(1-s)*q_measured+s*q_stand`, with linear
+   `s=clamp(successful_control_time/duration,0,1)`. This is deliberately not a
+   frozen-origin smoothstep trajectory. Missing state cannot advance it, and no
+   policy output enters this command path.
 5. Hold the fixed target at `STAND_HOLD`, without a time-based automatic release.
    Verify actual support and measured pose, then type **s + Enter**. The status
    includes `startup.standing_max_joint_error_radians` and
-   `startup.measured_max_velocity_radians_per_second`; these inform the operator,
-   not an automatic declaration of standing or contact.
-6. Reset history and run the stationary standing reference (0.8 m root height,
-   upright orientation at the initial measured heading, fixed standing joints,
-   zero velocities). Over `policy_blend_seconds` (default 2 s), quintic-blend
-   from the fixed standing target to policy output. Previous-action feedback
-   describes the blended target actually executed. Nonfinite output cannot
-   complete this handover. Blend progress pauses across failed inference or
-   missing state; the first recovered output cannot skip directly to full policy
-   control just because wall time elapsed. Only then enter `STANDING` and accept Pico input.
+   `startup.measured_max_velocity_radians_per_second`; these inform the operator.
+   The key confirms intent to hand over; it does not declare standing, contact,
+   balance, or stability.
+6. Reset history and previous action, then run the stationary standing reference
+   (0.8 m root height, upright orientation at the initial measured heading, fixed
+   standing joints, zero velocities). The default `policy_blend_seconds=0` makes
+   s a direct policy takeover on the next valid cycle. A nonzero configured value
+   enables the optional quintic `POLICY_BLEND`; failed inference or missing state
+   pauses that optional blend. Only policy readiness enters `STANDING` and accepts
+   Pico input; neither route establishes physical stability.
 7. The first Pico session
    does **not** require the reference joints to match the suspended measured pose;
    it resets policy history and blends from the last standing target to the live
@@ -720,6 +726,10 @@ as an emergency stop. Use onsite hardware procedures. Writer publishing/damping
 exceptions and explicit SDK false returns are retained in `writer.error` and
 reported, not hidden behind a success verdict. Main-path failures during setup
 use the same dependency-order cleanup, and recording/save is SIGINT-shielded.
+Each retained control row is emitted through a bounded callback in the same cycle
+as its measured snapshot, policy inputs/action and final published target; it is
+not reconstructed later from independently sampled streams. Recording can still
+truncate at its configured bound and is evidence for diagnosis, not stability.
 
 ## 9. Pause and resume
 
@@ -768,17 +778,21 @@ operator's decision.
 
 ```
 action = ONNX(observation_history, goal)
-target = default_joint_position + action_scale * action
+target = default_joint_position + policy_action_scale * action
 LowCmd_.motor_cmd[i].q = target
 ```
 
-This is the steady-state path. During startup and Pico transitions the output is
-the fixed-pose path is `origin + smooth_fraction * (standing_target - origin)`;
-policy handover/Pico transitions use
-`origin + smooth_fraction * (policy_target - origin)`. The quintic fraction
-increases from 0 to 1; inference does not run during fixed-pose preparation/hold,
-but continues during policy blends. No position clamp, slew limit or `[-1, 1]`
-clipping is added.
+`policy_action_scale` is the trained/exported per-joint scale. The SONIC-style
+hardware PD profile supplies `kp`/`kd` and hardware effort limits separately; it
+must not substitute SONIC's action scaling into this policy equation.
+
+This is the steady-state path. Fixed-pose preparation uses
+`(1-s)*measured_q_current + s*standing_target`, with fresh measured q each cycle.
+The default standing handover is direct after local s confirmation; nonzero
+`policy_blend_seconds` optionally uses
+`origin + smooth_fraction*(policy_target-origin)`. Inference does not run during
+fixed-pose preparation/hold, but continues during an optional policy blend. No
+position clamp, slew limit or `[-1,1]` clipping is added.
 `motor_cmd[0..28]` get
 `mode = 1`, `dq = 0`, `tau = 0`, `kp`/`kd` from the gains, and slots 29..34 stay at
 `mode = 0` so hand motors are never commanded. `mode_pr = 0` and `mode_machine`
@@ -793,10 +807,10 @@ The phase does not change.
 
 `deployment/config/g1_gains.json` supplies only numbers:
 
-- `kp`, `kd`, `torque_limit`, `velocity_limit`, `position_lower`, `position_upper`,
-  `action_scale`, `default_joint_position`: taken from
-  `contract.robot_parameters(mjcf)` unless overridden in the file, so the trained
-  actuator constants win by default.
+- `kp`, `kd`, `torque_limit`, `velocity_limit`, `position_lower`, `position_upper`
+  are hardware-PD/limit values (the selected profile may use SONIC-derived PD).
+  `policy_action_scale` and `default_joint_position` remain the independent
+  trained/exported policy contract from `contract.robot_parameters(mjcf)`.
 - `damping_kd`: used only by the operator stop path.
 - Diagnostic thresholds: `maximum_temperature`, `maximum_tilt_error`,
   `state_timeout_ms`, `inference_timeout_ms`.
@@ -804,8 +818,9 @@ The phase does not change.
   `maximum_start_position_error`.
 - Fixed standing: `standing_joint_position` defaults to the trained joint pose,
   validated as 29 finite values within the configured joint ranges. It can be
-  explicitly set in the profile for a verified pose. `policy_blend_seconds`
-  controls the separate handover after manual s confirmation.
+  explicitly set in the profile for a verified pose. `preparation_mode` defaults
+  to measured-q linear preparation. `policy_blend_seconds` defaults to zero for
+  direct takeover after manual s confirmation; a positive value opts into blend.
 - `imu_frame` must be `torso_as_pelvis`; another value refuses to start.
 - `policy_sha256` optionally pins the exact ONNX file, verified at startup.
 
@@ -1016,11 +1031,12 @@ teleop after reboot.
 
 ## 16. Operator handover: verified parameters, manual gates
 
-**Current startup revision (synced 2026-10-30):** fixed-endpoint quintic preparation ->
-`STAND_HOLD` waiting for local **s + Enter** -> `POLICY_BLEND` ->
-`STANDING/input_ready`, in both modes. This revision postdates
-the board tests in sections 15/17. `STANDING/input_ready` is a software phase,
-not measured balance confirmation. First-session suspended-pose matching
+**Current startup revision:** measured-q linear preparation -> `STAND_HOLD`
+waiting for local **s + Enter** -> direct standing-policy takeover ->
+`STANDING/input_ready`, in both modes. A positive configured policy blend inserts
+`POLICY_BLEND`, but the default is zero. This revision postdates the board tests
+in sections 15/17. `STANDING/input_ready` and s are software/operator gates, not
+measured balance or stability confirmation. First-session suspended-pose matching
 is removed; subsequent reentry checking remains. The later operator-requested
 change removes live expiring leases and reference time limits entirely (section
 4). `--max-gap`, `--stale-timeout` and producer `--timeout`, and onboard
@@ -1221,11 +1237,13 @@ Section 17's shadow results describe that older startup behavior, not validation
 of this repair. Do not repeat the earlier motor test on the assumption that a
 shadow functionality pass proved standing stability.
 
-The source now implements the fixed-target preparation, manual s
-confirmation, separate quintic policy handover and ordered shutdown in section
-8. It adds `standing_joint_position` (default trained pose),
-`policy_blend_seconds=2`, startup diagnostic/confirmation status, joined/error
-writer statistics, and a nested SIGINT cleanup shield. Tests exercise immutable
+That 2026-10-30 revision implemented frozen-endpoint preparation, manual s
+confirmation, a two-second quintic policy handover and ordered shutdown. The
+current measured-q/direct-takeover defaults in sections 8 and 16 supersede its
+preparation and handover details; the historical record is retained to identify
+what the cited board run actually exercised. It added `standing_joint_position`,
+startup diagnostic/confirmation status, joined/error writer statistics, and a
+nested SIGINT cleanup shield. Tests exercise immutable
 ramp endpoints, no policy execution during preparation/hold, no Pico before
 confirmation/handover, inference-gap recovery, blocked publishing/damping,
 repeated SIGINT, launch failure and partial-runtime cleanup. They use mocked
@@ -1244,6 +1262,8 @@ records were preserved. No teleop, motor writer or ownership request was started
   EGL 960x540/JPEG, native CRC and actual finite ONNX inference.
 - `smooth-20261030-shadow-check.json`: isolated channel, 112 status samples,
   PREPARING -> STAND_HOLD -> explicit test s input -> POLICY_BLEND -> STANDING.
+  This is a historical run of the superseded nonzero-blend revision, not evidence
+  for the current measured-q/direct-takeover path.
   Policy steps were zero before confirmation, then 583; zero discarded outputs,
   `writer=null`, no publication, normal exit 0 and owner lock released.
   The test s was injected into a pseudo-terminal for shadow only, not teleop.

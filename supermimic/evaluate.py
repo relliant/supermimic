@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import sys
 import time
@@ -28,6 +29,10 @@ parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=os.path.join(REPO, "data", "lafan1_g1"))
+parser.add_argument("--source-fps", type=float, default=None,
+                    help="source motion rate; defaults to checkpoint args.source_fps, then historical 30 Hz")
+parser.add_argument("--reference-cache-device", default="cpu",
+                    help="body reference cache location: cpu, same, or cuda:N")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
 add_swanlab_args(parser)
 add_launcher_args(parser)
@@ -37,27 +42,42 @@ import numpy as np
 import torch
 
 import supermimic.networks as networks
+from supermimic.checkpoint import resolve_checkpoint_contract
 from supermimic.env import TrackingSim, make_sim
 from supermimic.kinematics import G1Kinematics
-from supermimic.mdp import MAX_STEP_REWARD, OBS_DIM, MDP
+from supermimic.mdp import MAX_STEP_REWARD, MDP
 from supermimic.motion import MotionLib
 from supermimic.networks import Policy
 from supermimic.robot import default_joint_pos_list
+from supermimic.train_config import validate_reference_cache_device
+
+HISTORICAL_SOURCE_FPS = 30.0
+
+
+def resolve_source_fps(checkpoint: dict | None, override: float | None = None) -> float:
+    """Resolve source sampling rate without guessing from the motion directory."""
+    value = override
+    if value is None:
+        arguments = checkpoint.get("args", {}) if isinstance(checkpoint, dict) else {}
+        value = arguments.get("source_fps", HISTORICAL_SOURCE_FPS) if isinstance(arguments, dict) else HISTORICAL_SOURCE_FPS
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        origin = "--source-fps" if override is not None else "checkpoint args.source_fps"
+        raise ValueError(f"{origin} must be a finite positive number")
+    return float(value)
+
 
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
 kin = G1Kinematics(dev)
-motion = MotionLib.from_dir(args.motion_dir, kin, dev)
-mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
-C = len(motion.names)
 
 
 @torch.no_grad()
-def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
+def evaluate(env: TrackingSim, mdp: MDP, ck: dict, record: str | None = None) -> dict:
+    contract = resolve_checkpoint_contract(ck)
     a_ = ck["args"]
-    K, Hh = a_["goal_frames"], a_["hist"]
+    K, Hh = contract.goal_frames, contract.hist
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
-    pi = Policy(OBS_DIM, 73 * K, hist=Hh).to(dev)
+    pi = Policy(contract.obs_dim, 73 * K, hist=Hh).to(dev)
     pi.load_state_dict(ck["pi"])
     pi.eval()
     ids = torch.arange(C, device=dev)
@@ -99,6 +119,18 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     return res
 
 
+def require_matching_source_fps(checkpoint: dict, active_fps: float, override: float | None) -> None:
+    """Reject watcher checkpoints that require a differently resampled motion library."""
+    if override is not None:
+        return
+    checkpoint_fps = resolve_source_fps(checkpoint)
+    if checkpoint_fps != active_fps:
+        raise ValueError(
+            f"checkpoint source_fps={checkpoint_fps:g} conflicts with active motion library "
+            f"source_fps={active_fps:g}; use one rate per evaluator or pass --source-fps explicitly"
+        )
+
+
 def log_evaluation(tracking_run, result: dict, checkpoint: dict) -> None:
     if tracking_run is None:
         return
@@ -114,12 +146,26 @@ def log_evaluation(tracking_run, result: dict, checkpoint: dict) -> None:
     tracking_run.log(metrics, step=checkpoint["iteration"])
 
 
+initial_checkpoint = torch.load(args.ckpt, map_location=dev) if args.ckpt else None
+initial_paths = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt"))) if not args.ckpt else []
+if initial_checkpoint is None and initial_paths:
+    initial_checkpoint = torch.load(initial_paths[0], map_location="cpu")
+source_fps = resolve_source_fps(initial_checkpoint, args.source_fps)
+validate_reference_cache_device(args.reference_cache_device)
+motion = MotionLib.from_dir(args.motion_dir, kin, dev, src_fps=source_fps,
+                            reference_cache_device=args.reference_cache_device)
+C = len(motion.names)
+
 sim_cfg = make_sim(dev, args)
 with track_experiment(args, log_dir=args.run_dir, job_type="evaluation") as tracking_run, launch_simulation(sim_cfg, args):
+    mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev))
     env = TrackingSim(sim_cfg, C, motion, mdp, eval_mode=True)
     if args.ckpt:
-        ck = torch.load(args.ckpt, map_location=dev)
-        res = evaluate(env, ck, args.record)
+        ck = initial_checkpoint
+        contract = resolve_checkpoint_contract(ck)
+        mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev), observation_schema=contract.schema)
+        env.mdp = mdp
+        res = evaluate(env, mdp, ck, args.record)
         log_evaluation(tracking_run, res, ck)
         print(json.dumps({k: v for k, v in res.items() if k != "per_clip"}, indent=1))
         sys.exit(0)
@@ -136,8 +182,12 @@ with track_experiment(args, log_dir=args.run_dir, job_type="evaluation") as trac
         for c in todo:
             it = int(os.path.basename(c)[5:11])
             ck = torch.load(c, map_location=dev)
+            require_matching_source_fps(ck, source_fps, args.source_fps)
             t0 = time.time()
-            res = evaluate(env, ck)
+            contract = resolve_checkpoint_contract(ck)
+            mdp = MDP(kin, motion, torch.tensor(default_joint_pos_list(), device=dev), observation_schema=contract.schema)
+            env.mdp = mdp
+            res = evaluate(env, mdp, ck)
             line = f"{it},{ck['wall_time'] / 3600:.4f},{ck['saved_at']},{time.strftime('%Y-%m-%d %H:%M:%S')},{res['norm_return']:.4f},{res['norm_return_framew']:.4f},{res['n_failed']},{'|'.join(res['failed'])}\n"
             open(out_csv, "a").write(line)
             json.dump(res, open(c.replace(".pt", "_eval.json"), "w"), indent=1)

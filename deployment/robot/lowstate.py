@@ -185,9 +185,9 @@ def apply_imu_calibration(quaternion_wxyz: np.ndarray, gyroscope: np.ndarray,
                           calibration_wxyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Apply the fixed sensor-to-policy-base axis calibration.
 
-    ``torso_as_pelvis`` uses the measured torso IMU directly as the policy base
-    state, so the same rotation is applied to orientation and gyro and no waist
-    kinematics are involved.
+    The source is ``rt/lowstate.imu_state``. The same fixed mounting rotation is
+    applied to its wxyz orientation and body-frame gyro; no secondary sensor or
+    waist kinematics are involved.
     """
     from deployment.robot.alignment import multiply_quaternion_wxyz, normalize_quaternion_wxyz
 
@@ -218,11 +218,21 @@ class LowStateMonitor:
     """
 
     def __init__(self, *, topic: str = LOWSTATE_TOPIC,
+                 sensor_to_policy_base_wxyz: np.ndarray | None = None,
                  calibration_wxyz: np.ndarray | None = None) -> None:
+        if sensor_to_policy_base_wxyz is not None and calibration_wxyz is not None:
+            raise ValueError(
+                "sensor_to_policy_base_wxyz conflicts with legacy calibration_wxyz"
+            )
+        calibration = (sensor_to_policy_base_wxyz
+                       if sensor_to_policy_base_wxyz is not None else calibration_wxyz)
         self.topic = topic
-        self.calibration_wxyz = (np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-                                 if calibration_wxyz is None
-                                 else np.asarray(calibration_wxyz, dtype=np.float64))
+        self.sensor_to_policy_base_wxyz = (
+            np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            if calibration is None else np.asarray(calibration, dtype=np.float64)
+        )
+        # Attribute compatibility for callers not yet migrated to the canonical name.
+        self.calibration_wxyz = self.sensor_to_policy_base_wxyz
         self._lock = threading.Lock()
         self._snapshot: RobotSnapshot | None = None
         self._counters = MonitorCounters()
@@ -347,7 +357,7 @@ class LowStateMonitor:
             return None
 
         calibrated_quaternion, calibrated_gyro = apply_imu_calibration(
-            quaternion, gyroscope, self.calibration_wxyz,
+            quaternion, gyroscope, self.sensor_to_policy_base_wxyz,
         )
         return RobotSnapshot(
             joint_position=position.astype(np.float32),

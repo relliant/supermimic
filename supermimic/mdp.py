@@ -10,30 +10,34 @@ from dataclasses import dataclass
 
 import torch
 
+from .checkpoint import LEGACY_SCHEMA, PAPER_SCHEMA
 from .kinematics import G1Kinematics
 from .motion import CONTROL_DT, MotionLib
 from .rotations import mat_to_6d, quat_to_mat, mat_to_quat, rot_angle_sq, yaw_mat
 
 STATE_DIM = 71
-OBS_DIM = 29 + 29 + 3 + 3 + 29 + 6
+OBS_DIM = 29 + 29 + 3 + 3 + 29
+LEGACY_OBS_DIM = OBS_DIM + 6
 XI_DIM = 33
 NUM_J = 29
 
-# Table A.1 sensor noise (uniform half-widths), plus the reference-relative orientation
-OBS_NOISE = torch.cat(
+# Table A.1 sensor noise (uniform half-widths). The paper observation has no
+# reference-relative root orientation; that feature remains available only in
+# the explicit legacy99 schema for old checkpoints.
+_PAPER_OBS_NOISE = torch.cat(
     (
         torch.full((29,), 0.01),
         torch.full((29,), 0.5),
         torch.full((3,), 0.2),
         torch.full((3,), 0.05),
         torch.zeros(29),
-        torch.full((6,), 0.05),
     )
 )
-# normalization of the obs before the policy (qd and angular velocity are large)
-OBS_SCALE = torch.cat(
-    (torch.ones(29), torch.full((29,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(29), torch.ones(6))
+_PAPER_OBS_SCALE = torch.cat(
+    (torch.ones(29), torch.full((29,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(29))
 )
+OBS_NOISE = _PAPER_OBS_NOISE
+OBS_SCALE = _PAPER_OBS_SCALE
 MAX_STEP_REWARD = (4 * 1.0 + 2 * 0.5) * CONTROL_DT
 
 
@@ -83,44 +87,59 @@ INV_DIM = 1 + 6 + 3 + 3 + 29 + 29
 
 
 class MDP:
-    def __init__(self, kin: G1Kinematics, motion: MotionLib, default_q: torch.Tensor, cfg: RewardCfg = RewardCfg()):
+    def __init__(self, kin: G1Kinematics, motion: MotionLib, default_q: torch.Tensor, cfg: RewardCfg = RewardCfg(),
+                 observation_schema: str = PAPER_SCHEMA):
+        if observation_schema not in (PAPER_SCHEMA, LEGACY_SCHEMA):
+            raise ValueError(f"unknown observation schema {observation_schema!r}")
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.default_q = default_q
+        self.schema = observation_schema
+        self.obs_dim = OBS_DIM if observation_schema == PAPER_SCHEMA else LEGACY_OBS_DIM
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
         dev = default_q.device
-        self.obs_noise = OBS_NOISE.to(dev)
-        self.obs_scale = OBS_SCALE.to(dev)
+        if observation_schema == PAPER_SCHEMA:
+            self.obs_noise = _PAPER_OBS_NOISE.to(dev)
+            self.obs_scale = _PAPER_OBS_SCALE.to(dev)
+        else:
+            self.obs_noise = torch.cat((_PAPER_OBS_NOISE, torch.full((6,), 0.05))).to(dev)
+            self.obs_scale = torch.cat((_PAPER_OBS_SCALE, torch.ones(6))).to(dev)
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
-        """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
+        """Noise-free proprioception, with orientation only for legacy99."""
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1:30]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
-        rel = mat_to_6d(Rt @ self.motion.root_R[f])
-        return torch.cat((q - self.default_q - dq0, qd, (Rt @ w.unsqueeze(-1)).squeeze(-1), g_b, a_prev, rel), -1)
+        observation = torch.cat((q - self.default_q - dq0, qd, (Rt @ w.unsqueeze(-1)).squeeze(-1), g_b, a_prev), -1)
+        if self.schema == LEGACY_SCHEMA:
+            observation = torch.cat((observation, mat_to_6d(Rt @ self.motion.root_R[f])), -1)
+        return observation
 
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
 
     # ---------------- reward / termination ----------------
-    def reward(self, S, f, a, a_prev, terms: bool = False):
-        """Per-step reward (already multiplied by dt) comparing S with reference frame f."""
+    def reward(self, S, f, a, a_prev, terms: bool = False, reference=None):
+        """Per-step reward, optionally using a prepared ``(body_p, body_R, body_v, body_w)`` reference.
+
+        ``reference`` is appended after ``terms`` to preserve the existing positional API.
+        """
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
         rp, rR = m.root_p[f], m.root_R[f]
+        ref_p, ref_R, ref_v, ref_w = m.body_reference(f) if reference is None else reference
         # reference bodies re-anchored to the robot's root (xy + yaw), as in BeyondMimic
         dR = yaw_mat(R @ rR.transpose(-1, -2))
         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
-        ref_bR = dR.unsqueeze(-3) @ m.body_R[f]
+        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (ref_p - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
+        ref_bR = dR.unsqueeze(-3) @ ref_R
         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
-        e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
-        e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
+        e_lv = ((ref_v - bv) ** 2).sum(-1).mean(-1)
+        e_av = ((ref_w - bw) ** 2).sum(-1).mean(-1)
         e_rp = ((rp - p) ** 2).sum(-1)
         e_ro = rot_angle_sq(rR, R)
         r_track = (
@@ -161,17 +180,18 @@ class MDP:
         alive = (1 - torch.sigmoid((e_z - self.cfg.term_height) / tz)) * (1 - torch.sigmoid((e_tilt - self.cfg.term_tilt) / tt))
         return 1 - alive
 
-    def critic_features(self, S, f, xi) -> torch.Tensor:
-        """Critic input: invariant state, goal, sim context, and robot-vs-reference errors."""
+    def critic_features(self, S, f, xi, reference_positions=None) -> torch.Tensor:
+        """Critic input, optionally using prepared body reference positions."""
         m = self.motion
         p, R, v, w, q, qd = S
         H = yaw_mat(R)
         Ht = H.transpose(-1, -2)
         rp, rR = m.root_p[f], m.root_R[f]
         bp = self.kin.forward(p, R, v, w, q, qd)[0]
+        ref_p = m.body_positions(f) if reference_positions is None else reference_positions
         dR = yaw_mat(R @ rR.transpose(-1, -2))
         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (m.body_p[f] - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
+        ref_bp = anchor.unsqueeze(-2) + ((dR.unsqueeze(-3) @ (ref_p - rp.unsqueeze(-2)).unsqueeze(-1)).squeeze(-1))
         e_body = (Ht.unsqueeze(-3) @ (ref_bp - bp).unsqueeze(-1)).squeeze(-1).flatten(-2)
         e_root = (Ht @ (rp - p).unsqueeze(-1)).squeeze(-1)
         rel = mat_to_6d(R.transpose(-1, -2) @ rR)

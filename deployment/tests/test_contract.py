@@ -97,6 +97,9 @@ def original_modules():
     kinematics = types.ModuleType(f"{package_name}.kinematics")
 
     class InertKinematics:
+        tracked_idx = list(range(14))
+        num_bodies = 14
+
         def forward(self, position, rotation, linear_velocity, angular_velocity, joints, joint_velocity):
             frame_count = position.shape[0]
             return (
@@ -198,6 +201,7 @@ def test_observation_matches_original_mdp_without_extra_scale(original_modules):
     )
     mdp = original_modules.mdp.MDP.__new__(original_modules.mdp.MDP)
     mdp.default_q = default_position
+    mdp.schema = "legacy99"
     mdp.motion = types.SimpleNamespace(root_R=quat_to_mat(reference_quaternion))
     state = (
         torch.zeros(2, 3), root_rotation, torch.zeros(2, 3),
@@ -344,7 +348,7 @@ def test_robot_constants_and_compiled_limits_match_source(mjcf):
         ) or isinstance(node, ast.ImportFrom) and (node.module or "").startswith("isaaclab")
         or isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "G1_CFG" for target in node.targets)
     )]
-    original = {"__file__": str(robot_path)}
+    original = {"__file__": str(robot_path), "__name__": "supermimic.robot", "__package__": "supermimic"}
     exec(compile(syntax, str(robot_path), "exec"), original)
     parameters = contract.robot_parameters(mjcf)
     assert parameters["joint_names"] == original["G1_JOINT_NAMES"]

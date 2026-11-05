@@ -391,7 +391,7 @@ def test_status_carries_measured_reference_and_command_columns():
     assert status["reference"]["selection"] == "newest_buffered_pose"
     assert status["reference"]["preview_state"] == "live"
     assert status["diagnostics"]["maximum_torque_ratio"] is not None
-    assert status["imu_convention"]["frame"] == "torso_as_pelvis"
+    assert status["imu_convention"]["frame"] == "lowstate_base_imu"
     json.dumps(status, allow_nan=False)
 
 

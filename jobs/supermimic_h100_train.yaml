@@ -1,76 +1,44 @@
-# SuperMimic on Mondo aliyun H100 — stage 2: the LAFAN1 reproduction run (paper Fig. 4a).
-#
-# One H100, 4096 envs, 20000 iterations. The reference run on an RTX PRO 6000 reached the paper
-# target (evaluation normalized return 0.82) at iteration 12000 / 1.24 h and 40/40 clips at 14000 /
-# 1.47 h, so 20000 iterations leaves margin and takes roughly 2 h on one GPU.
-#
-# Requires jobs/supermimic_h100_smoke.yaml to have run using the prepared $CODE/.venv
-# and the LAFAN1 + G1 assets in $CODE/data. This job only trains and evaluates.
-#
-# Submit:
-#   md_ak submit /data/nas_ray/home/sia.luo/supermimic/jobs/supermimic_h100_train.yaml
+# Standalone formal training template. Requires canonical-config smoke receipt.
 config_version: 1
 cluster: rx-brain.aliyun_sh_h100
 image: ai-base:starvla-cuda12.8_devel-ubuntu22.04-v5
 num_gpus: 1
-experiment_name: "supermimic-lafan1"
-shared_workspace: /data/nas_ray/home/sia.luo/supermimic
-log_folder: "logs"
-
+experiment_name: supermimic-g1-paper93-train
+shared_workspace: __SUPERMIMIC_RELEASE__
+log_folder: logs
 os_env_vars:
   PYTHONUNBUFFERED: "1"
-  HF_ENDPOINT: "https://hf-mirror.com"
-  WARP_CACHE_PATH: "/data/nas_ray/home/sia.luo/supermimic/.cache/warp"
-  TORCHINDUCTOR_CACHE_DIR: "/data/nas_ray/home/sia.luo/supermimic/.cache/inductor"
-  MPLCONFIGDIR: "/tmp/mpl"
   PYTHONDONTWRITEBYTECODE: "1"
-
+  WARP_CACHE_PATH: __SUPERMIMIC_RELEASE__/.cache/warp
+  TORCHINDUCTOR_CACHE_DIR: __SUPERMIMIC_RELEASE__/.cache/inductor
+  EXPECTED_SOURCE_DIGEST: 0000000000000000000000000000000000000000000000000000000000000000
 tasks:
-  - name: "supermimic-train"
-    type: "shell"
+  - name: supermimic-g1-paper93-train
+    type: shell
     streaming: true
     cmd: |
       set -euo pipefail
-      CODE=/data/nas_ray/home/sia.luo/supermimic
-      PY=$CODE/.venv/bin/python
-      RUN=/data/nas_ray/home/sia.luo/experiments/supermimic/lafan1_main
+      CODE=__SUPERMIMIC_RELEASE__
+      RUN=__SUPERMIMIC_RUN__
+      SMOKE_RUN="$RUN-smoke"
+      PY="$CODE/.venv/bin/python"
+      SUBMITTED_CONFIG="$CODE/jobs/supermimic_h100_train.yaml"
+      CANONICAL_CONFIG="$CODE/jobs/supermimic_h100.yaml"
+      RECEIPT="$SMOKE_RUN/smoke-receipt.json"
       cd "$CODE"
-      unset PYTHONPATH PYTHONHOME
-
-      test "$(git -c safe.directory="$CODE" rev-parse HEAD)" = 264db00276b29d22ac2dd9ee161c148561740e4a
-      test "$(git -c safe.directory="$CODE" hash-object local.patch)" = 1e88207760ebb3eee0fb9d5729f27bb8eb701e59
-      git apply --reverse --check local.patch
-      test "$(< "$CODE/.cache/smoke-passed")" = "$(git hash-object local.patch)"
-      test -x "$PY" || { echo "no venv: run jobs/supermimic_h100_smoke.yaml first" >&2; exit 1; }
-      test "$(ls data/lafan1_g1 | wc -l)" -eq 40 || { echo "no LAFAN1 data: run the smoke job first" >&2; exit 1; }
-
-      nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
-      test ! -e "$RUN/train_log.csv" || { echo "Existing run: choose a new output directory or explicitly resume" >&2; exit 1; }
+      unset PYTHONPATH PYTHONHOME UV_PROJECT_ENVIRONMENT UV_PYTHON VIRTUAL_ENV
+      test -x "$PY" || { echo "prepared environment missing" >&2; exit 1; }
+      "$PY" tools/cluster_job.py verify --root "$CODE" --config "$SUBMITTED_CONFIG"
+      "$PY" tools/cluster_job.py verify --root "$CODE" --config "$CANONICAL_CONFIG"
+      "$PY" tools/cluster_job.py check-contract --config "$SUBMITTED_CONFIG" --canonical "$CANONICAL_CONFIG"
+      "$PY" tools/cluster_job.py check-dataset --root "$CODE" --config "$CANONICAL_CONFIG" \
+        --motion-dir __MOTION_DIR__ --source-fps __SOURCE_FPS__
+      "$PY" tools/cluster_job.py check-receipt --root "$CODE" --config "$CANONICAL_CONFIG" --receipt "$RECEIPT"
+      test ! -e "$RUN" || { echo "formal run already exists: $RUN" >&2; exit 1; }
       mkdir -p "$RUN"
-      "$PY" supermimic/train.py --log_dir "$RUN" --iterations 20000 --ckpt_every 2000 \
-        --log_every 50 --num_envs 4096 --swanlab_mode online 2>&1 | tee -a "$RUN/stdout.log"
-
-  - name: "supermimic-eval"
-    type: "shell"
-    streaming: true
-    cmd: |
-      set -euo pipefail
-      CODE=/data/nas_ray/home/sia.luo/supermimic
-      PY=$CODE/.venv/bin/python
-      RUN=/data/nas_ray/home/sia.luo/experiments/supermimic/lafan1_main
-      cd "$CODE"
-      unset PYTHONPATH PYTHONHOME
-
-      # No --watch: evaluates every checkpoint that has no row in eval.csv yet, then exits.
-      "$PY" supermimic/evaluate.py --run_dir "$RUN" --every 1 --swanlab_mode online
-      cat "$RUN/eval.csv"
-      "$PY" tools/plot.py "$RUN" --out "$RUN/success_curve.png" || true
-      # Report learning quality separately from whether the training process completed.
-      "$PY" - "$RUN/eval.csv" <<'PYREPORT'
-      import csv
-      import sys
-      with open(sys.argv[1]) as evaluation_file:
-          evaluations = list(csv.DictReader(evaluation_file))
-      successful = [row for row in evaluations if float(row['norm_return']) >= 0.82 and int(row['n_failed']) == 0]
-      print('TARGET_REACHED', bool(successful), 'CHECKPOINTS_EVALUATED', len(evaluations))
-      PYREPORT
+      nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv
+      "$PY" supermimic/train.py --log_dir "$RUN" --iterations 320000 --ckpt_every 2000 \
+        --log_every 50 --num_envs 4096 --buffer_steps 1000 --utd 0.4 \
+        --motion_dir __MOTION_DIR__ --source-fps __SOURCE_FPS__ \
+        --reference-cache-device cpu --observation-schema paper93 --amp none --swanlab_mode online 2>&1 | tee "$RUN/stdout.log"
+      # Evaluation remains a separately sized, explicitly submitted operation.

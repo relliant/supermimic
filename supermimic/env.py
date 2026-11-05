@@ -66,23 +66,11 @@ class TrackingSim:
 
         # ---- sim context xi = [friction, joint offsets(29), torso com offset(3)] ----
         self.xi = torch.zeros(self.N, 33, device=dev)
+        self._torso_com_baseline = self.robot.data.body_com_pose_b.torch[:, self.torso_id, :3].clone()
         self._setup_friction()
         if eval_mode:
             self.xi[:, 0] = 1.0
-        else:
-            self.xi[:, 0] = torch.empty(self.N, device=dev).uniform_(0.3, 1.2)
-            com = torch.stack(
-                (
-                    torch.empty(self.N, device=dev).uniform_(-0.025, 0.025),
-                    torch.empty(self.N, device=dev).uniform_(-0.05, 0.05),
-                    torch.empty(self.N, device=dev).uniform_(-0.05, 0.05),
-                ),
-                -1,
-            )
-            self.xi[:, 30:33] = com
-            default_com = self.robot.data.body_com_pose_b.torch[:, self.torso_id, :3].clone()
-            self.robot.set_coms_index(coms=(default_com + com).unsqueeze(1), body_ids=[self.torso_id])
-        self._apply_friction()
+            self._apply_friction(torch.arange(self.N, device=dev))
 
         # ---- episode bookkeeping ----
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
@@ -108,9 +96,32 @@ class TrackingSim:
         mu_all = wp.to_torch(model.shape_material_mu)
         mu_all[shape_body < 0] = 0.3 if not self.eval_mode else 1.0
 
-    def _apply_friction(self):
-        self._mu_view[:] = self.xi[:, :1]
+    def _apply_friction(self, env_ids: torch.Tensor):
+        self._mu_view[env_ids] = self.xi[env_ids, :1]
         self.sim.backend_manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
+
+    def _randomize_domain(self, env_ids: torch.Tensor):
+        """Resample per-episode physical parameters for the selected training environments."""
+        if self.eval_mode or len(env_ids) == 0:
+            return
+        n = len(env_ids)
+        dev = self.device
+        self.xi[env_ids, 0] = torch.empty(n, device=dev).uniform_(0.3, 1.2)
+        self.xi[env_ids, 1:30] = torch.empty(n, 29, device=dev).uniform_(-0.01, 0.01)
+        self.xi[env_ids, 30:33] = torch.stack(
+            (
+                torch.empty(n, device=dev).uniform_(-0.025, 0.025),
+                torch.empty(n, device=dev).uniform_(-0.05, 0.05),
+                torch.empty(n, device=dev).uniform_(-0.05, 0.05),
+            ),
+            -1,
+        )
+        self._apply_friction(env_ids)
+        self.robot.set_coms_index(
+            coms=(self._torso_com_baseline[env_ids] + self.xi[env_ids, 30:33]).unsqueeze(1),
+            body_ids=[self.torso_id],
+            env_ids=env_ids,
+        )
 
     # ------------------------------------------------------------------ state
     def state(self):
@@ -174,8 +185,7 @@ class TrackingSim:
         self.start_bin[env_ids] = bins
         self.ep_disc_ret[env_ids] = 0.0
         self.ep_ret[env_ids] = 0.0
-        if not self.eval_mode:
-            self.xi[env_ids, 1:30] = torch.empty(n, 29, device=dev).uniform_(-0.01, 0.01)
+        self._randomize_domain(env_ids)
         self.scene.reset(env_ids)
 
     def refresh(self):

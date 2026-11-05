@@ -30,6 +30,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from supermimic.checkpoint import LEGACY_SCHEMA, resolve_checkpoint_contract
 from supermimic.rotations import mat_to_quat, quat_to_mat, so3_exp
 
 from deployment.common.contract import (
@@ -96,8 +97,14 @@ def load_policy(checkpoint: str | Path) -> tuple[Policy, dict[str, Any]]:
     arguments = contents.get("args")
     if not isinstance(arguments, dict):
         raise ValueError("checkpoint must contain an 'args' dictionary")
-    history_length = positive_integer(arguments.get("hist"), "checkpoint args.hist")
-    goal_frames = positive_integer(arguments.get("goal_frames"), "checkpoint args.goal_frames")
+    contract = resolve_checkpoint_contract(contents)
+    if contract.schema != LEGACY_SCHEMA:
+        raise ValueError(
+            f"deployment schema-v1 supports only {LEGACY_SCHEMA} (99 observations); "
+            f"checkpoint uses {contract.schema} ({contract.obs_dim} observations)"
+        )
+    history_length = contract.hist
+    goal_frames = contract.goal_frames
     state = contents["pi"]
     for name, tensor in state.items():
         if not isinstance(name, str) or not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():

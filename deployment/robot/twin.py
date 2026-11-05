@@ -9,8 +9,8 @@ Two translucent ghosts are drawn when their data exists: the Pico reference
 (blue) and the commanded target received read-only on ``rt/lowcmd`` (orange).
 
 Quantities that ``rt/lowstate`` cannot observe are labelled on the page: world XY
-and height are fixed, and the IMU is the torso IMU used directly as the policy
-base (``torso_as_pelvis``), not a reconstructed pelvis measurement.
+and height are fixed, and policy orientation comes from ``rt/lowstate.imu_state``
+with the configured mounting rotation, not from a reconstructed secondary sensor.
 """
 
 from __future__ import annotations
@@ -350,8 +350,8 @@ PAGE = """<!doctype html>
 <div id="phase">waiting for data</div></header>
 <div class="banner">Solid body = measured. Blue ghost = newest buffered Pico pose
 (not the controller playback cursor); hidden when stopped, missing or stalled.
-Orange ghost = commanded target. World XY and height are NOT measured; the IMU is the
-torso IMU used directly as the policy base (torso_as_pelvis).</div>
+Orange ghost = commanded target. World XY and height are NOT measured; policy orientation
+comes from rt/lowstate.imu_state with the configured mounting rotation.</div>
 <main>
  <div class="panel"><img id="view" src="/stream.mjpg" alt="twin view"></div>
  <div class="panel">
@@ -815,7 +815,9 @@ def main(argv: list[str] | None = None) -> int:
         twin = KinematicTwin(arguments.mjcf, root_height=arguments.root_height,
                              width=arguments.width, height=arguments.height,
                              hand_visuals=hand_visuals)
-        monitor = LowStateMonitor(calibration_wxyz=gains.sensor_to_pelvis_wxyz)
+        monitor = LowStateMonitor(
+            sensor_to_policy_base_wxyz=gains.sensor_to_policy_base_wxyz,
+        )
         monitor.attach(arguments.domain, arguments.interface)
         observer = None
         if arguments.show_command:

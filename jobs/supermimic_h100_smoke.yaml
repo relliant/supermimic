@@ -1,93 +1,44 @@
-# SuperMimic on Mondo aliyun H100 — stage 1: reuse the environment and verify the stack.
-#
-# Why this job exists: the repository's environment is not a wheel on PyPI. It is Isaac Lab 3.0.0
-# (kit-less: no Isaac Sim, no Kit, no PhysX) at commit 46d6cc3, installed as a uv project
-# (torch 2.11.0 + CUDA 13, newton @ 71eeba1, warp-lang 1.17.0, mujoco 3.15), which the project's
-# Dockerfile.kitless builds with `uv sync --frozen --extra all --extra importers`. None of the
-# cluster images ship it, so tools/setup_uv.sh is run separately to build <repo>/.venv once.
-# This job never reinstalls or synchronizes that user-prepared environment.
-#
-# Reuses the environment and assets; each smoke run keeps its own output directory.
-#
-# Submit (see jobs/README.md for the preconditions):
-#   md_ak submit /data/nas_ray/home/sia.luo/supermimic/jobs/supermimic_h100_smoke.yaml
+# Standalone smoke template. Render this and canonical supermimic_h100.yaml identically.
 config_version: 1
 cluster: rx-brain.aliyun_sh_h100
-# The image only has to provide a CUDA driver-visible linux + compiler: the Isaac Lab stack is
-# installed from PyPI, not taken from the image, and `isaacsim` is deliberately absent (kit-less).
-# This is the image the other aliyun_sh_h100 jobs in this account use, so it is already pullable.
 image: ai-base:starvla-cuda12.8_devel-ubuntu22.04-v5
 num_gpus: 1
-experiment_name: "supermimic-smoke"
-shared_workspace: /data/nas_ray/home/sia.luo/supermimic
-log_folder: "logs"
-
+experiment_name: supermimic-paper93-smoke
+shared_workspace: __SUPERMIMIC_RELEASE__
+log_folder: logs
 os_env_vars:
   PYTHONUNBUFFERED: "1"
-  CONVERSION_MODE: "host"
-  # hf-mirror is the only working Hugging Face egress from this cluster.
-  HF_ENDPOINT: "https://hf-mirror.com"
-  # Keep warp/torch.compile/inductor caches next to the code (the container run does the same via
-  # run_container.sh) so `torch.compile` is only paid once.
-  WARP_CACHE_PATH: "/data/nas_ray/home/sia.luo/supermimic/.cache/warp"
-  TORCHINDUCTOR_CACHE_DIR: "/data/nas_ray/home/sia.luo/supermimic/.cache/inductor"
-  MPLCONFIGDIR: "/tmp/mpl"
   PYTHONDONTWRITEBYTECODE: "1"
-  TOKENIZERS_PARALLELISM: "false"
-
+  WARP_CACHE_PATH: __SUPERMIMIC_RELEASE__/.cache/warp
+  TORCHINDUCTOR_CACHE_DIR: __SUPERMIMIC_RELEASE__/.cache/inductor
+  EXPECTED_SOURCE_DIGEST: 0000000000000000000000000000000000000000000000000000000000000000
 tasks:
-  - name: "supermimic-smoke"
-    type: "shell"
+  - name: supermimic-paper93-smoke
+    type: shell
     streaming: true
     cmd: |
       set -euo pipefail
-      CODE=/data/nas_ray/home/sia.luo/supermimic
-      VENV=$CODE/.venv
-      PY=$VENV/bin/python
+      CODE=__SUPERMIMIC_RELEASE__
+      SMOKE_RUN=__SUPERMIMIC_RUN__-smoke
+      PY="$CODE/.venv/bin/python"
+      SUBMITTED_CONFIG="$CODE/jobs/supermimic_h100_smoke.yaml"
+      CANONICAL_CONFIG="$CODE/jobs/supermimic_h100.yaml"
+      RECEIPT="$SMOKE_RUN/smoke-receipt.json"
       cd "$CODE"
       unset PYTHONPATH PYTHONHOME UV_PROJECT_ENVIRONMENT UV_PYTHON VIRTUAL_ENV
-
-      echo "=== 1. GPU / driver (torch 2.11 is the CUDA 13 build: needs driver >= 580) ==="
-      nvidia-smi --query-gpu=index,name,memory.total,driver_version,compute_cap --format=csv
-      nproc
-      df -h /data/nas_ray/home/sia.luo | tail -1
-
-      echo "=== 2. code provenance ==="
-      test "$(git -c safe.directory="$CODE" rev-parse HEAD)" = 264db00276b29d22ac2dd9ee161c148561740e4a
-      test "$(git -c safe.directory="$CODE" hash-object local.patch)" = 1e88207760ebb3eee0fb9d5729f27bb8eb701e59
-
-      git apply --reverse --check local.patch
-
-      echo "=== 3. reuse the prepared environment (no uv sync) ==="
-      test -x "$PY" || { echo "Run tools/setup_uv.sh manually before submitting" >&2; exit 1; }
-      "$PY" - <<'PYCHECK'
-      import torch, mujoco, warp
-      import isaaclab, isaaclab_newton, newton, swanlab
-      print("torch", torch.__version__, "mujoco", mujoco.__version__, "warp", warp.__version__)
-      assert torch.cuda.is_available()
-      print("device", torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
-      PYCHECK
-
-      echo "=== 4. data (skipped if already present) ==="
-      CLIP_COUNT=$("$PY" -c 'from pathlib import Path; print(len(list(Path("data/lafan1_g1").glob("*.csv"))))')
-      if [ "$CLIP_COUNT" -ne 40 ] || [ ! -f data/g1_usd/g1_29dof/g1_29dof.usda ]; then
-        PYTHON="$PY" bash tools/download_data.sh
-      else
-        echo "reusing data: $(ls data/lafan1_g1 | wc -l) clips"
-      fi
-      test "$(ls data/lafan1_g1 | wc -l)" -eq 40
-      test -f data/g1_description/g1_29dof.xml
-      test -f data/g1_usd/g1_29dof/g1_29dof.usda
-
-      echo "=== 5. FK vs simulator (expected agreement ~1e-6) ==="
-      "$PY" tools/test_env.py --num_envs 64
-
-      echo "=== 6. training smoke including policy updates after warm-up ==="
-      RUN=/data/nas_ray/home/sia.luo/experiments/supermimic/smoke-$(date -u +%Y%m%dT%H%M%SZ)
-      mkdir -p "$RUN"
-      "$PY" supermimic/train.py --log_dir "$RUN" --iterations 510 --ckpt_every 510 \
-        --log_every 10 --num_envs 4096 --swanlab_mode online
-      test -f "$RUN/ckpt_000510.pt"
-      mkdir -p "$CODE/.cache"
-      git hash-object local.patch > "$CODE/.cache/smoke-passed"
-      echo "SMOKE PASSED"
+      test -x "$PY" || { echo "prepared environment missing" >&2; exit 1; }
+      "$PY" tools/cluster_job.py verify --root "$CODE" --config "$SUBMITTED_CONFIG"
+      "$PY" tools/cluster_job.py verify --root "$CODE" --config "$CANONICAL_CONFIG"
+      "$PY" tools/cluster_job.py check-contract --config "$SUBMITTED_CONFIG" --canonical "$CANONICAL_CONFIG"
+      "$PY" tools/cluster_job.py check-dataset --root "$CODE" --config "$CANONICAL_CONFIG" \
+        --motion-dir __MOTION_DIR__ --source-fps __SOURCE_FPS__
+      nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv
+      test ! -e "$SMOKE_RUN" || { echo "smoke run already exists: $SMOKE_RUN" >&2; exit 1; }
+      mkdir -p "$SMOKE_RUN"
+      "$PY" supermimic/train.py --log_dir "$SMOKE_RUN" --iterations 12 --ckpt_every 12 \
+        --log_every 1 --num_envs 4096 --buffer_steps 1000 --utd 0.4 \
+        --motion_dir __MOTION_DIR__ --source-fps __SOURCE_FPS__ \
+        --reference-cache-device cpu --observation-schema paper93 --amp none --swanlab_mode online 2>&1 | tee "$SMOKE_RUN/stdout.log"
+      "$PY" tools/cluster_job.py record-smoke --root "$CODE" --config "$CANONICAL_CONFIG" \
+        --run "$SMOKE_RUN" --checkpoint "$SMOKE_RUN/ckpt_000012.pt" --receipt "$RECEIPT"
+      "$PY" tools/cluster_job.py check-receipt --root "$CODE" --config "$CANONICAL_CONFIG" --receipt "$RECEIPT"

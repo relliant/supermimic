@@ -3,7 +3,125 @@
 Use the authenticated H100 development pod (`ssh mondo-aliyun-h100`), not the local
 desktop's separate md_ak session. No token transfer or new login is needed there.
 
-## Code and environment
+## Convert SOMA 120 FPS motions
+
+The source `data/g1` CSVs use SOMA's headered Euler format, not MotionLib's quaternion
+format. The converter follows the [pinned SOMA exporter](https://github.com/NVIDIA/soma-retargeter/blob/cbdb2b494a2af82137bf9b6f15122d60167281c4/soma_retargeter/io/csv.py):
+centimeters to meters, fixed-axis `xyz` Euler degrees to XYZW quaternions, and revolute
+joint degrees to radians. It maps joints by name and applies no extra axis rotation.
+
+```bash
+python tools/convert_g1_dataset.py /absolute/data/g1 /absolute/data/g1_soma120
+# Resume only the same converter-owned directory and conversion settings:
+python tools/convert_g1_dataset.py /absolute/data/g1 /absolute/data/g1_soma120 --resume
+```
+
+The new output must be a sibling of the source. Original data is never overwritten.
+Conversion preserves all 120 FPS rows; training performs the only resampling to 50 Hz.
+The converter emits progress and `.conversion-config.json`, `.conversion-receipts.jsonl`,
+and `.conversion-summary.json`. The final summary includes exact source/control frame
+counts and reference-cache memory estimates. A successful conversion does not prove the
+full corpus fits GPU memory: account for FK construction, replay, simulator and BPTT
+memory before submitting. Do not silently reduce the dataset or paper batch sizes.
+
+## Reference-cache placement
+
+Training and evaluation default to `--reference-cache-device cpu`; the job templates
+also set it explicitly. Root/joint references and frame metadata stay on the training
+GPU. Only body FK positions, rotations and velocities live on the cache device, and
+selected reference batches are transferred before compiled reward/critic calculations.
+Cache placement is runtime configuration, not checkpoint compatibility metadata.
+
+For the converted corpus (51,915,358 control frames), base references occupy about
+18.07 GB on the training GPU and body FK occupies about 52.33 GB in host RAM, excluding
+clip metadata, parsing/FK workspace, replay, simulation, compilation and BPTT. Loading
+preallocates final arrays and fills them by clip/chunk rather than retaining all FK
+chunks and concatenating another full copy. Host RAM must cover the cache plus working
+headroom within the worker's container limit; development-node RAM is not a guarantee.
+
+Use `--reference-cache-device same` to keep the body cache on the compute device, or
+`--reference-cache-device cuda:1` only when a second GPU is actually allocated. These
+options do not enable DDP or change data coverage, FP32 reference precision, or batch
+sizes. The provided jobs still request **one GPU**. CPU mode trades GPU memory for host
+RAM and transfer overhead; it is not a promise of higher throughput or of fitting the
+entire training workload. Validate available memory and run the full-dataset GPU smoke
+before formal training.
+
+## Current paper93 job templates
+
+`supermimic_h100.yaml` is a fail-closed template, not a directly submit-ready file.
+It requests one GPU from `rx-brain.aliyun_sh_h100`. A single shell task runs smoke,
+validates its receipt, and only then starts formal training; this does not depend on
+platform sibling-task ordering. The standalone smoke and train templates remain available. Because each submitted YAML
+has its own content digest, render both the canonical YAML and the selected standalone
+YAML with the identical release, run and source FPS. Each standalone job verifies its own
+submitted config plus the canonical config; smoke records and training checks the receipt
+against the canonical digest. The formal phase runs 320,000
+iterations with an explicitly rendered absolute `--motion_dir`,
+`--observation-schema paper93`, `--amp none`, and `--utd 0.4`. Evaluation is deliberately
+not part of the job: the large dataset size and one-environment-per-motion evaluation
+require an explicit later decision.
+
+Create an immutable release under
+`/data/nas_ray/home/sia.luo/supermimic/releases/paper93-<UTCstamp>-<sourceprefix>`.
+Reuse the prepared environment, data and untouched IsaacLab checkout by symlink; do not
+install packages in a worker. Render both `shared_workspace` and every command path,
+and supply the converted dataset's absolute path and confirmed 120 FPS explicitly (neither has a default):
+
+Stage a copy first: the config must be inside its source root, at the exact relative
+path used by the remote commands. Do not render over the working-tree templates.
+
+```bash
+STAGE=$(mktemp -d)
+cp -R supermimic tools jobs "$STAGE/"
+git rev-parse HEAD > "$STAGE/source-git-head.txt"
+git status --porcelain=v1 > "$STAGE/source-git-status.txt"
+python tools/cluster_job.py render \
+  --root "$STAGE" --template jobs/supermimic_h100.yaml \
+  --output "$STAGE/jobs/supermimic_h100.yaml" \
+  --release /data/nas_ray/home/sia.luo/supermimic/releases/paper93-<UTCstamp>-<sourceprefix> \
+  --run /data/nas_ray/home/sia.luo/experiments/supermimic/g1_paper93_<UTCstamp> \
+  --motion-dir /absolute/path/to/converted/g1 \
+  --source-fps 120
+python tools/cluster_job.py validate-config --config "$STAGE/jobs/supermimic_h100.yaml"
+python tools/cluster_job.py verify --root "$STAGE" --config "$STAGE/jobs/supermimic_h100.yaml"
+python tools/cluster_job.py fingerprint --root "$STAGE" \
+  --config "$STAGE/jobs/supermimic_h100.yaml" > "$STAGE/source-manifest.json"
+python tools/cluster_job.py submit --root "$STAGE" \
+  --config "$STAGE/jobs/supermimic_h100.yaml" --dry-run
+```
+
+Rendering computes the content-only SHA-256 over actual `supermimic/**/*.py`, the helper,
+`tools/convert_g1_dataset.py` when present, and normalized rendered config. Git commit/dirty status is recorded separately in the
+release manifest and is not trusted as the equality digest. Copy the rendered config
+into the release at the same `jobs/...` path before verifying the immutable release.
+Never replace the expected digest with a worker-computed value. For standalone execution,
+repeat the render command for `jobs/supermimic_h100_smoke.yaml` or
+`jobs/supermimic_h100_train.yaml` using the exact same `--release`, `--run`,
+`--motion-dir`, and `--source-fps`. Standalone jobs fail closed if their motion path or
+FPS differs from the canonical config. Copy both that rendered file and the rendered canonical file into
+the release under their original `jobs/` names.
+
+Before smoke, `check-dataset` uses the converter's shared validator to require a complete
+120 FPS conversion at the rendered absolute path and verify roots, inventory/counts,
+receipt integrity, every output hash, and frame conservation. The smoke uses a fresh run
+directory, the same 1,000-step replay capacity as formal training, and UTD 0.4. Updates
+start once eight steps are available; it only records its digest-bound
+receipt after a replay-ready log row proves actor and critic updates and the checkpoint
+proves a paper93 policy. The receipt binds the exact formal config, conversion config and
+summary SHA-256 values, smoke run, checkpoint path and checkpoint SHA-256; checkpoint iteration and
+policy-update counters must equal the log row. It is immediately revalidated before
+formal training. Formal training refuses an existing run. The helper calls the authenticated Central submission API;
+it neither accepts nor prints tokens. Remove `--dry-run` only after local rendering,
+release sync, and remote verification. Do not submit from this checkout as part of these
+preparation steps.
+
+## Historical 2026-10-26 run record
+
+The remainder of this document records job 74284 and its former mutable-checkout
+workflow for reproducibility; it is not the submission procedure for the paper93 run.
+
+### Code and environment
 
 - Shared code: `/data/nas_ray/home/sia.luo/supermimic` — the repository root itself, laid out
   exactly like the developer checkout (`<code>/supermimic/`, `<code>/tools/`, `<code>/jobs/`, …).

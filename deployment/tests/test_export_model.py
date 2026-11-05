@@ -109,6 +109,20 @@ class StandaloneExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least two"):
             export_policy.build_model_parity_samples(self.policy, 1)
 
+    def test_paper93_checkpoint_is_rejected_by_schema_v1_exporter(self):
+        checkpoint = self.directory / "paper93.pt"
+        state = {name: tensor.clone() for name, tensor in self.policy.state_dict().items()}
+        state["obs_norm.mean"] = torch.zeros(93)
+        state["obs_norm.var"] = torch.ones(93)
+        state["dec.0.weight"] = torch.zeros_like(state["dec.0.weight"][:, :32 + 3 * 93])
+        torch.save({
+            "pi": state,
+            "args": {"hist": 3, "goal_frames": 2, "observation_schema": "paper93", "observation_dim": 93},
+            "observation_schema": "paper93", "observation_dim": 93,
+        }, checkpoint)
+        with self.assertRaisesRegex(ValueError, "schema-v1 supports only legacy99"):
+            export_policy.load_policy(checkpoint)
+
     def test_existing_destinations_including_symlinks_are_never_followed(self):
         sentinel = self.directory / "sentinel"
         sentinel.write_bytes(b"preserve existing output")

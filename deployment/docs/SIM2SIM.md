@@ -244,9 +244,12 @@ mkdir -p .cache/deployment/standing
 
 - `direct-policy` starts learned closed-loop control immediately with the static
   standing reference. It is a diagnostic baseline, not a hardware startup option.
-- `robot-startup` reuses the robot adapter's fixed-pose preparation and policy
-  blending, then keeps the standing policy running without a Pico session.
-  Confirmation is automatic **only in this explicitly selected simulation mode**.
+- `robot-startup` reuses measured-q preparation and the configured policy
+  handover, then keeps the standing policy running without a Pico session. A
+  bounded Cartesian root spring/damper supports preparation in this diagnostic
+  and is released at the simulated confirmation boundary. Confirmation and that
+  support/release mechanism are automatic **only in this explicit simulation
+  mode**; neither exists as an automatic real-hardware action.
 - `--seconds` is required and specifies the post-blend standing duration in this
   mode; preparation and blend time are additional. Physics advances during all
   stages, including fixed-pose preparation. There is no state reset at handover.
@@ -254,23 +257,30 @@ mkdir -p .cache/deployment/standing
   and playback-only options are not supported in this diagnostic. It runs as
   fast as computation permits, without a real-time deadline claim.
 - Existing outputs are refused, output parents must exist, and paths must be
-  distinct. Diagnostic NPZ recordings are bounded startup traces, not the normal
-  motion-playback NPZ schema; check the JSON recording/truncation information.
+  distinct. Diagnostic NPZ recordings are bounded same-cycle startup traces:
+  measured state, policy inputs/action, blend state and final target are captured
+  together, up to the configured sample bound. They are not the normal
+  motion-playback schema; check JSON recording/truncation and support/release
+  fields.
 
 Inspect phase-separated displacement, tilt, root height, foot movement/contact
 and torque-saturation metrics, together with actual physics and inference counts.
-No external support or suspension is modeled, including during fixed-pose
-preparation. A fall during that stage must not be attributed to the later policy
-handover: such a run is not equivalent to an operator supporting a real robot
-until `s`. Foot movement includes legitimate balancing motions and is not by
-itself proof of a commanded step or contact slip.
+In `robot-startup`, preparation uses the bounded simulation-only root support
+described above, and the report records its limits, peak wrench, release time and
+post-release measurements. `direct-policy` remains unsupported. This synthetic
+support is not a suspension model, operator procedure, or hardware feature; a
+successful release does not validate real support, contact, actuator behavior or
+standing stability. Foot movement includes legitimate balancing motions and is
+not by itself proof of a commanded step or contact slip.
 
 The diagnostic reports `success_evaluated=false`: completing a rollout is **not**
 a standing pass. If both cases drift or fall, the static reference/checkpoint has
 not demonstrated standing in this model. If only startup fails, compare the
-preparation state and blend history before changing the controller. If both are
-stable, hardware IMU, contact, timing and actuator differences still require
-separate validation; simulation success does not establish hardware safety.
+preparation, support release and handover history before changing the controller.
+If both are stable, hardware IMU, contact, timing and actuator differences still
+require separate validation. This release is simulation-only; no real-hardware
+validation was performed, and simulation success establishes neither hardware
+stability nor safety.
 
 ### Local standing comparison (2026-11-01)
 

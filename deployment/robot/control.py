@@ -37,6 +37,7 @@ from deployment.robot.features import (
 from deployment.robot.lowcmd import CommandMailbox, LowCommandWriter, WriterJoinTimeout
 from deployment.robot.lifecycle import defer_sigint
 from deployment.robot.lowstate import JOINT_COUNT
+from deployment.robot.alignment import tilt_angle_radians
 from deployment.robot.safety import diagnose, summarize
 from deployment.streaming.live import LiveReferenceReceiver
 from deployment.streaming.protocol import (
@@ -52,10 +53,14 @@ PHASE_STOPPED = "STOPPED"
 PHASE_STANDING = "STANDING"
 PHASE_STAND_HOLD = "STAND_HOLD"
 PHASE_POLICY_BLEND = "POLICY_BLEND"
+PHASE_POLICY_DIRECT_PENDING = "POLICY_DIRECT_PENDING"
+PHASE_POLICY_STABILIZING = "POLICY_STABILIZING"
 
+# Append new phases only: recorded integer indices from earlier schemas stay valid.
 PHASE_ORDER = (PHASE_WAITING, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING,
                PHASE_HOLD, PHASE_STOPPED, PHASE_STANDING, PHASE_STAND_HOLD,
-               PHASE_POLICY_BLEND)
+               PHASE_POLICY_BLEND, PHASE_POLICY_DIRECT_PENDING,
+               PHASE_POLICY_STABILIZING)
 
 _CONTROLLER_STATUS_WRITE = """
 if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -146,13 +151,15 @@ class RobotAdapter:
     """
 
     def __init__(self, policy, gains, snapshot_supplier, publish_target, *,
-                 monotonic=time.monotonic, perf_counter=time.perf_counter) -> None:
+                 monotonic=time.monotonic, perf_counter=time.perf_counter,
+                 record_callback=None) -> None:
         self.policy = policy
         self.gains = gains
         self.snapshot_supplier = snapshot_supplier
         self.publish_target = publish_target
         self._monotonic = monotonic
         self._perf_counter = perf_counter
+        self.record_callback = record_callback
         self.window: np.ndarray | None = None
         self.name = "waiting"
         self.history: np.ndarray | None = None
@@ -164,6 +171,7 @@ class RobotAdapter:
         self.ramp_started = 0.0
         self.ramp_seconds = 0.0
         self.policy_blend_elapsed = 0.0
+        self.preparation_elapsed = 0.0
         self._last_successful_policy_tick: float | None = None
         self.alignment: ReferenceAlignment | None = None
         self.alignment_offset_radians: float | None = None
@@ -175,6 +183,8 @@ class RobotAdapter:
         self.last_target: np.ndarray | None = None
         self._goal_cache: np.ndarray | None = None
         self._goal_key: np.ndarray | None = None
+        # Lightweight same-cycle outcome for startup admission; no history/goal copy.
+        self.last_tick_result: dict | None = None
 
     # -- reference ---------------------------------------------------------
     def accept_reference(self, reference, name: str, *, reset: bool) -> None:
@@ -251,23 +261,38 @@ class RobotAdapter:
         self.previous_action[:] = 0.0
         self._goal_cache = None
         self._goal_key = None
-        self.begin_pose_ramp(snapshot.joint_position, self.gains.standing_joint_position,
-                             self.gains.preparation_seconds)
+        if getattr(self.gains, "preparation_mode", "frozen_origin_smoothstep") == "measured_q_linear":
+            self.ramp_origin = np.asarray(snapshot.joint_position, dtype=np.float64).copy()
+            self.ramp_target = self.gains.standing_joint_position.copy()
+            self.ramp_seconds = self.gains.preparation_seconds
+            self.preparation_elapsed = 0.0
+            self.ramps += 1
+            self.mode = "measured_pose_ramp"
+        else:
+            self.begin_pose_ramp(snapshot.joint_position, self.gains.standing_joint_position,
+                                 self.gains.preparation_seconds)
 
     def begin_standing_policy(self) -> None:
         """Explicitly leave the fixed-pose hold, resetting inference history."""
         if self.mode != "pose" or self.last_target is None:
             raise RuntimeError("Standing policy requires a completed fixed-pose preparation")
         self.history = None
-        self.begin_policy_ramp(self.last_target, self.gains.policy_blend_seconds)
+        self.previous_action[:] = 0.0
+        if self.gains.policy_blend_seconds == 0:
+            self.mode = "policy"
+            self.policy_blend_elapsed = 0.0
+            self._last_successful_policy_tick = None
+        else:
+            self.begin_policy_ramp(self.last_target, self.gains.policy_blend_seconds)
 
     @property
     def ramp_fraction(self) -> float:
-        if self.mode not in ("pose_ramp", "policy_ramp"):
+        if self.mode not in ("pose_ramp", "measured_pose_ramp", "policy_ramp"):
             return 1.0
         if self.ramp_seconds <= 0:
             return 1.0
         elapsed = (self.policy_blend_elapsed if self.mode == "policy_ramp"
+                   else self.preparation_elapsed if self.mode == "measured_pose_ramp"
                    else self._monotonic() - self.ramp_started)
         return max(0.0, min(1.0, elapsed / self.ramp_seconds))
 
@@ -276,10 +301,16 @@ class RobotAdapter:
         if self.mode == "pose":
             if self.pose_target is None:
                 return False
+            snapshot = self.snapshot_supplier() if self.record_callback is not None else None
             self._publish(self.pose_target)
+            self._emit_record(status=("fixed_pd" if snapshot is not None else "no_snapshot"),
+                              snapshot=snapshot, mode=self.mode,
+                              final_target=self.pose_target, blend_fraction=1.0)
             return True
         if self.mode == "pose_ramp":
             return self._ramp_tick()
+        if self.mode == "measured_pose_ramp":
+            return self._measured_ramp_tick()
         if self.window is None:
             return False
         return self._policy_tick()
@@ -289,7 +320,31 @@ class RobotAdapter:
             return False
         fraction = self.ramp_fraction
         target = self.ramp_origin + smooth_fraction(fraction) * (self.ramp_target - self.ramp_origin)
+        snapshot = self.snapshot_supplier() if self.record_callback is not None else None
         self._publish(target)
+        self._emit_record(status=("fixed_pd" if snapshot is not None else "no_snapshot"),
+                          snapshot=snapshot, mode=self.mode, final_target=target,
+                          blend_fraction=fraction)
+        if fraction >= 1.0:
+            self.pose_target = self.ramp_target.copy()
+            self.mode = "pose"
+        return True
+
+    def _measured_ramp_tick(self) -> bool:
+        snapshot = self.snapshot_supplier()
+        if snapshot is None or self.ramp_target is None:
+            self._emit_record(status="no_snapshot", snapshot=None, mode=self.mode)
+            return False
+        self.preparation_elapsed = min(
+            self.ramp_seconds, self.preparation_elapsed + CONTROL_DT,
+        )
+        fraction = (1.0 if self.ramp_seconds <= 0
+                    else self.preparation_elapsed / self.ramp_seconds)
+        target = ((1.0 - fraction) * np.asarray(snapshot.joint_position, dtype=np.float64)
+                  + fraction * self.ramp_target)
+        self._publish(target)
+        self._emit_record(status="fixed_pd", snapshot=snapshot, mode=self.mode,
+                          final_target=target, blend_fraction=fraction)
         if fraction >= 1.0:
             self.pose_target = self.ramp_target.copy()
             self.mode = "pose"
@@ -299,7 +354,12 @@ class RobotAdapter:
         snapshot = self.snapshot_supplier()
         if snapshot is None:
             self._last_successful_policy_tick = None
+            self._emit_record(status="no_snapshot", snapshot=None, mode=self.mode)
             return False
+        recorder = getattr(self.record_callback, "__self__", None)
+        recording = (self.record_callback is not None
+                     and getattr(recorder, "accepting", True))
+        input_previous_action = self.previous_action.copy() if recording else self.previous_action
         observation = build_observation(
             snapshot.joint_position, snapshot.joint_velocity,
             snapshot.root_quaternion_wxyz, snapshot.angular_velocity_body,
@@ -309,18 +369,28 @@ class RobotAdapter:
         self.history = (initialize_history(observation, self.policy.history_length)
                         if self.history is None
                         else update_history(self.history, observation))
+        goal = self._goal()
+        record_history = self.history if recording else None
+        record_goal = goal if recording else None
         started = self._perf_counter()
         try:
-            action = self.policy.infer(self.history, self._goal())
+            action = self.policy.infer(self.history, goal)
         except ValueError:
             # Non-finite action: nothing meaningful can be computed for this tick.
             # Keep publishing the previous target; the phase does not change.
             self.discarded_ticks += 1
             self.inference_seconds = self._perf_counter() - started
             self._last_successful_policy_tick = None
+            self._emit_record(
+                status="inference_failed", snapshot=snapshot, mode=self.mode,
+                input_previous_action=input_previous_action, observation=observation,
+                history=record_history, goal=record_goal,
+                inference_seconds=self.inference_seconds,
+            )
             return False
         self.inference_seconds = self._perf_counter() - started
-        target = self.gains.default_joint_position + self.gains.action_scale * action
+        unblended_target = self.gains.default_joint_position + self.gains.action_scale * action
+        target = unblended_target
         blending = self.mode == "policy_ramp"
         if blending:
             now = self._monotonic()
@@ -338,9 +408,24 @@ class RobotAdapter:
             (target - self.gains.default_joint_position) / self.gains.action_scale,
             dtype=np.float32,
         ) if blending else self.last_action.copy()
+        generated_at = self._monotonic()
         self._publish(target)
         self.steps += 1
+        recorded_mode = "policy_ramp" if blending else "policy"
+        self._emit_record(
+            status="success", snapshot=snapshot, mode=recorded_mode,
+            input_previous_action=input_previous_action, observation=observation,
+            history=record_history, goal=record_goal, raw_action=self.last_action,
+            unblended_target=unblended_target, final_target=target,
+            blend_fraction=(self.ramp_fraction if blending else 1.0),
+            inference_seconds=self.inference_seconds, target_generated_at=generated_at,
+        )
         return True
+
+    def _emit_record(self, **sample) -> None:
+        if self.record_callback is not None:
+            sample["reference"] = (None if self.window is None else self.window[0])
+            self.record_callback(sample)
 
     def _goal(self) -> np.ndarray:
         key = self.window
@@ -365,6 +450,65 @@ class RobotAdapter:
             "inference_seconds": self.inference_seconds,
             "alignment_offset_radians": self.alignment_offset_radians,
         }
+
+
+@dataclass(frozen=True)
+class AdmissionResult:
+    """Small JSON-safe decision made from one measured snapshot."""
+
+    accepted: bool
+    reason: str
+    measurements: dict
+
+    def describe(self) -> dict:
+        return {"accepted": self.accepted, "reason": self.reason,
+                "measurements": self.measurements}
+
+
+def evaluate_startup_snapshot(snapshot, standing_position, reference_quaternion, *,
+                              max_position_error: float, max_velocity: float,
+                              max_tilt_radians: float) -> AdmissionResult:
+    """Validate one takeover/stability snapshot without transport side effects."""
+    if snapshot is None:
+        return AdmissionResult(False, "missing_snapshot", {})
+    try:
+        position = np.asarray(snapshot.joint_position, dtype=np.float64)
+        velocity = np.asarray(snapshot.joint_velocity, dtype=np.float64)
+        quaternion = np.asarray(snapshot.root_quaternion_wxyz, dtype=np.float64)
+        standing = np.asarray(standing_position, dtype=np.float64)
+    except (TypeError, ValueError):
+        return AdmissionResult(False, "invalid_snapshot", {})
+    if position.shape != (JOINT_COUNT,) or velocity.shape != (JOINT_COUNT,):
+        return AdmissionResult(False, "invalid_joint_shape", {})
+    if quaternion.shape != (4,) or not np.isfinite(position).all() or not np.isfinite(velocity).all() \
+            or not np.isfinite(quaternion).all():
+        return AdmissionResult(False, "nonfinite_snapshot", {})
+    norm_error = abs(float(np.linalg.norm(quaternion)) - 1.0)
+    if norm_error > 0.05:
+        return AdmissionResult(False, "quaternion_norm", {"quaternion_norm_error": norm_error})
+    position_errors = np.abs(position - standing)
+    position_index = int(np.argmax(position_errors))
+    velocity_values = np.abs(velocity)
+    velocity_index = int(np.argmax(velocity_values))
+    try:
+        tilt = float(tilt_angle_radians(quaternion, np.asarray(reference_quaternion)))
+    except ValueError:
+        return AdmissionResult(False, "invalid_quaternion", {"quaternion_norm_error": norm_error})
+    measurements = {
+        "max_position_error": float(position_errors[position_index]),
+        "max_position_error_joint": position_index,
+        "max_velocity": float(velocity_values[velocity_index]),
+        "max_velocity_joint": velocity_index,
+        "tilt_radians": tilt,
+        "quaternion_norm_error": norm_error,
+    }
+    if measurements["max_position_error"] >= max_position_error:
+        return AdmissionResult(False, "position_error", measurements)
+    if measurements["max_velocity"] >= max_velocity:
+        return AdmissionResult(False, "velocity", measurements)
+    if tilt >= max_tilt_radians:
+        return AdmissionResult(False, "tilt", measurements)
+    return AdmissionResult(True, "accepted", measurements)
 
 
 @dataclass
@@ -402,6 +546,9 @@ class TeleopController:
         self.publisher = publisher
         self.writer = writer
         self.recorder = recorder
+        self._pending_record_samples: list[dict] = []
+        if recorder is not None:
+            self.adapter.record_callback = self._capture_record_sample
         self.metrics_path = metrics_path
         self.seconds = seconds
         self.status_period = status_period
@@ -447,9 +594,11 @@ class TeleopController:
             return False
         self.adapter.begin_standing_policy()
         self.standing_confirmed = True
-        self.phase = PHASE_POLICY_BLEND
-        print("POLICY_BLEND: operator confirmed support; blending from fixed standing target",
-              flush=True)
+        self.phase = (PHASE_POLICY_BLEND if self.adapter.mode == "policy_ramp"
+                      else PHASE_POLICY_DIRECT_PENDING)
+        handover = ("blending from fixed standing target" if self.adapter.mode == "policy_ramp"
+                    else "waiting for the first valid direct policy target")
+        print(f"{self.phase}: operator confirmed support; {handover}", flush=True)
         return True
 
     # -- sessions ----------------------------------------------------------
@@ -493,9 +642,12 @@ class TeleopController:
         if self.stop_requested:
             return PHASE_STOPPED
         if not self.input_ready:
-            if self.adapter.mode == "pose_ramp" or not self.startup_started:
+            if self.adapter.mode in ("pose_ramp", "measured_pose_ramp") or not self.startup_started:
                 return PHASE_PREPARING
-            return PHASE_POLICY_BLEND if self.standing_confirmed else PHASE_STAND_HOLD
+            if not self.standing_confirmed:
+                return PHASE_STAND_HOLD
+            return (PHASE_POLICY_BLEND if self.adapter.mode == "policy_ramp"
+                    else PHASE_POLICY_DIRECT_PENDING)
         if self.rejection is not None:
             return PHASE_HOLD
         if self.sessions_seen == 0:
@@ -546,7 +698,7 @@ class TeleopController:
         if self.adapter.steps > policy_steps_before:
             self.policy_times.append(self._monotonic())
         self.phase = self.derive_phase()
-        self._record_tick()
+        self._flush_record_samples()
         self._publish_status(now)
 
     def run(self) -> int:
@@ -695,7 +847,9 @@ class TeleopController:
             "confirmation_command": "s + Enter in controller terminal",
             "standing_max_joint_error_radians": position_error,
             "measured_max_velocity_radians_per_second": maximum_velocity,
-            "criterion": "fixed pose completed; local operator confirmation; finite policy handover completed; not balance verification",
+            "criterion": ("first valid policy target generated after local confirmation; not balance verification"
+                          if self.input_ready else
+                          "fixed pose and local confirmation only; awaiting first valid policy target; not balance verification"),
         }
 
     def policy_frequency_hz(self) -> float:
@@ -733,22 +887,19 @@ class TeleopController:
         if diagnostics is not None:
             print(f"{self.phase} {self.receiver.state} {summarize(diagnostics)}", flush=True)
 
-    def _record_tick(self) -> None:
+    def _capture_record_sample(self, sample: dict) -> None:
+        self._pending_record_samples.append(sample)
+
+    def _flush_record_samples(self) -> None:
         if self.recorder is None:
             return
-        snapshot = self.monitor.snapshot()
-        if snapshot is None:
-            return
-        self.recorder.append(
-            time=self._monotonic() - self.started_at,
-            phase=PHASE_ORDER.index(self.phase) if self.phase in PHASE_ORDER else -1,
-            joint_position=snapshot.joint_position,
-            joint_velocity=snapshot.joint_velocity,
-            target=self.adapter.last_target,
-            reference=(None if self.adapter.window is None
-                       else self.adapter.window[0]),
-            tick=snapshot.tick,
-        )
+        phase_index = PHASE_ORDER.index(self.phase) if self.phase in PHASE_ORDER else -1
+        for sample in self._pending_record_samples:
+            enriched = dict(sample)
+            enriched["time"] = max(0.0, self._monotonic() - self.started_at)
+            enriched["phase"] = phase_index
+            self.recorder.append_sample(enriched)
+        self._pending_record_samples.clear()
 
     def _write_metrics(self) -> None:
         if self.metrics_path is None:
@@ -779,6 +930,7 @@ class TeleopController:
             "writer": None if self.writer is None else self.writer.statistics(),
             "owner": self.ownership,
             "gains": self.gains.describe(),
+            "recording": None if self.recorder is None else self.recorder.statistics(),
             "input_ready": self.input_ready,
             "startup": self.startup_status(),
             "reference_time_limits": False,
@@ -792,46 +944,93 @@ class TeleopController:
 
 
 class RunRecorder:
-    """Bounded in-memory recording of the commanded and measured closed loop."""
+    """Bounded same-cycle inference records; never samples the monitor again."""
 
-    def __init__(self) -> None:
-        self.time: list[float] = []
-        self.phase: list[int] = []
-        self.joint_position: list[np.ndarray] = []
-        self.joint_velocity: list[np.ndarray] = []
-        self.target: list[np.ndarray] = []
-        self.reference: list[np.ndarray] = []
-        self.tick: list[int] = []
+    SCHEMA = "supermimic.policy_tick.v2"
 
-    def append(self, *, time: float, phase: int, joint_position, joint_velocity,
-               target, reference, tick: int) -> None:
-        self.time.append(float(time))
-        self.phase.append(int(phase))
-        self.joint_position.append(np.asarray(joint_position, dtype=np.float32))
-        self.joint_velocity.append(np.asarray(joint_velocity, dtype=np.float32))
-        self.target.append(np.full(JOINT_COUNT, np.nan, dtype=np.float32)
-                           if target is None else np.asarray(target, dtype=np.float32))
-        self.reference.append(np.full(71, np.nan, dtype=np.float32)
-                              if reference is None else np.asarray(reference, dtype=np.float32))
-        self.tick.append(int(tick))
+    def __init__(self, max_samples: int = 4096, *, metadata: dict | None = None) -> None:
+        if isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples <= 0:
+            raise ValueError("max_samples must be a positive integer")
+        self.max_samples = max_samples
+        self.metadata = {} if metadata is None else dict(metadata)
+        self.samples: list[dict] = []
+        self.dropped_samples = 0
+
+    @property
+    def accepting(self) -> bool:
+        return len(self.samples) < self.max_samples
+
+    def append_sample(self, sample: dict) -> None:
+        if not self.accepting:
+            self.dropped_samples += 1
+            return
+        frozen = {}
+        for key, value in sample.items():
+            if key == "snapshot" and value is not None:
+                for name in ("joint_position", "joint_velocity", "root_quaternion_wxyz",
+                             "angular_velocity_body"):
+                    array = np.array(getattr(value, name), dtype=np.float32, copy=True)
+                    array.flags.writeable = False
+                    frozen[name] = array
+                frozen["tick"] = int(value.tick)
+                frozen["received_at"] = float(value.received_at)
+                frozen["accepted_index"] = int(value.accepted_index)
+            elif isinstance(value, np.ndarray):
+                array = np.array(value, dtype=np.float32, copy=True)
+                array.flags.writeable = False
+                frozen[key] = array
+            elif key != "snapshot" and value is not None:
+                frozen[key] = value
+        self.samples.append(frozen)
+
+    def statistics(self) -> dict:
+        return {"schema": self.SCHEMA, "max_samples": self.max_samples,
+                "samples": len(self.samples), "dropped_samples": self.dropped_samples}
+
+    @staticmethod
+    def _array(samples, name, shape, *, fill=np.nan, dtype=np.float32):
+        return np.asarray([sample.get(name, np.full(shape, fill, dtype=dtype))
+                           for sample in samples], dtype=dtype).reshape((len(samples),) + shape)
 
     def save(self, path) -> None:
-        # An explicit handle keeps the caller's exact path; ``np.savez_compressed``
-        # would silently append ``.npz`` and defeat the "must not exist" check.
+        samples = self.samples
+        arrays = {
+            "schema": np.asarray(self.SCHEMA),
+            "status": np.asarray([sample.get("status", "unknown") for sample in samples]),
+            "mode": np.asarray([sample.get("mode", "unknown") for sample in samples]),
+            "valid_snapshot": np.asarray(["tick" in sample for sample in samples], dtype=bool),
+            "inference_valid": np.asarray([sample.get("status") == "success" for sample in samples], dtype=bool),
+            "tick": np.asarray([sample.get("tick", -1) for sample in samples], dtype=np.int64),
+            "accepted_index": np.asarray([sample.get("accepted_index", -1) for sample in samples], dtype=np.int64),
+            "received_at": np.asarray([sample.get("received_at", np.nan) for sample in samples]),
+            "time": np.asarray([sample.get("time", np.nan) for sample in samples], dtype=np.float64),
+            "phase": np.asarray([sample.get("phase", -1) for sample in samples], dtype=np.int8),
+            "reference": self._array(samples, "reference", (71,)),
+            "phases": np.asarray(PHASE_ORDER),
+            "metadata_json": np.asarray(json.dumps(self.metadata, allow_nan=False, sort_keys=True)),
+            "target_generated_at": np.asarray([sample.get("target_generated_at", np.nan) for sample in samples]),
+            "inference_seconds": np.asarray([sample.get("inference_seconds", np.nan) for sample in samples]),
+            "blend_fraction": np.asarray([sample.get("blend_fraction", np.nan) for sample in samples]),
+            "joint_position": self._array(samples, "joint_position", (JOINT_COUNT,)),
+            "joint_velocity": self._array(samples, "joint_velocity", (JOINT_COUNT,)),
+            "root_quaternion_wxyz": self._array(samples, "root_quaternion_wxyz", (4,)),
+            "angular_velocity_body": self._array(samples, "angular_velocity_body", (3,)),
+            "input_previous_action": self._array(samples, "input_previous_action", (ACTION_DIM,)),
+            "observation": self._array(samples, "observation", (99,)),
+            "raw_action": self._array(samples, "raw_action", (ACTION_DIM,)),
+            "unblended_target": self._array(samples, "unblended_target", (JOINT_COUNT,)),
+            "target": self._array(samples, "final_target", (JOINT_COUNT,)),
+            "history_valid": np.asarray(["history" in sample for sample in samples], dtype=bool),
+            "goal_valid": np.asarray(["goal" in sample for sample in samples], dtype=bool),
+            "dropped_samples": np.asarray(self.dropped_samples, dtype=np.int64),
+            "max_samples": np.asarray(self.max_samples, dtype=np.int64),
+        }
+        history_shape = next((sample["history"].shape for sample in samples if "history" in sample), (0, 99))
+        goal_shape = next((sample["goal"].shape for sample in samples if "goal" in sample), (0,))
+        arrays["history"] = self._array(samples, "history", history_shape, fill=0.0)
+        arrays["goal"] = self._array(samples, "goal", goal_shape, fill=0.0)
         with open(path, "xb") as stream:
-            np.savez_compressed(
-                stream,
-                time=np.asarray(self.time, dtype=np.float64),
-                phase=np.asarray(self.phase, dtype=np.int8),
-                joint_position=np.asarray(self.joint_position,
-                                          dtype=np.float32).reshape(-1, JOINT_COUNT),
-                joint_velocity=np.asarray(self.joint_velocity,
-                                          dtype=np.float32).reshape(-1, JOINT_COUNT),
-                target=np.asarray(self.target, dtype=np.float32).reshape(-1, JOINT_COUNT),
-                reference=np.asarray(self.reference, dtype=np.float32).reshape(-1, 71),
-                tick=np.asarray(self.tick, dtype=np.int64),
-                phases=np.asarray(PHASE_ORDER),
-            )
+            np.savez(stream, **arrays)
 
 
 # -- DDS ownership ---------------------------------------------------------
@@ -909,6 +1108,16 @@ def _positive(value: str) -> float:
     number = float(value)
     if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError("must be finite and positive")
+    return number
+
+
+def _positive_integer(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if number <= 0 or str(number) != value.strip():
+        raise argparse.ArgumentTypeError("must be a positive integer")
     return number
 
 
@@ -1008,6 +1217,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--seconds", type=_positive)
     parser.add_argument("--record", type=Path)
+    parser.add_argument("--record-samples", type=_positive_integer, default=4096,
+                        help="Maximum same-cycle samples retained in memory")
     parser.add_argument("--metrics", type=Path)
     parser.add_argument("--check", action="store_true",
                         help="Offline readiness report; opens no DDS and no Redis")
@@ -1092,7 +1303,16 @@ def main(argv: list[str] | None = None) -> int:
         client = connect_redis(arguments.redis_host, arguments.redis_port,
                                arguments.redis_db,
                                allow_remote=arguments.allow_remote_redis)
-        recorder = RunRecorder() if arguments.record is not None else None
+        recorder = (RunRecorder(arguments.record_samples, metadata={
+            "policy": str(arguments.policy.resolve()),
+            "policy_sha256": getattr(policy, "sha256", None),
+            "mjcf": str(arguments.mjcf.resolve()),
+            "mjcf_sha256": gains.provenance.get("mjcf_sha256"),
+            "profile": gains.provenance.get("profile"),
+            "profile_sha256": gains.provenance.get("profile_sha256"),
+            "gains": gains.describe(),
+            "coordinate_convention": "wxyz quaternion; body-frame gyro; SDK joint order",
+        }) if arguments.record is not None else None)
         controller = TeleopController(
             client=client, channel=arguments.channel, receiver=receiver,
             adapter=adapter, monitor=monitor, gains=gains, policy=policy,

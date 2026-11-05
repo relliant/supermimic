@@ -339,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy", required=True, type=Path)
     parser.add_argument("--stand-diagnostic", choices=("direct-policy", "robot-startup"),
                         help="Transport-free closed-loop standing diagnostic")
+    parser.add_argument("--stand-support", choices=("none", "root-spring"), default="none",
+                        help="Simulation-only bounded support during robot-startup preparation")
     parser.add_argument("--gains-profile", type=Path,
                         default=REPOSITORY / "deployment/config/g1_gains.json")
     motions = parser.add_mutually_exclusive_group()
@@ -389,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--stand-diagnostic currently requires --headless")
         if arguments.seconds is None:
             parser.error("--stand-diagnostic requires --seconds (post-blend duration)")
+        if arguments.stand_support != "none" and arguments.stand_diagnostic != "robot-startup":
+            parser.error("--stand-support root-spring requires --stand-diagnostic robot-startup")
         if incompatible:
             parser.error("--stand-diagnostic does not support motion/stream, GUI/video, loop, pause, ghost, tail, or pacing flags")
     if arguments.seconds is not None and (not math.isfinite(arguments.seconds) or arguments.seconds < CONTROL_DT):
@@ -436,12 +440,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ONNX CPU | H={policy.history_length} K={policy.goal_frames} | {simulation.clip.name}", flush=True)
         if arguments.stand_diagnostic:
             from deployment.robot.gains import ControllerGains
-            from deployment.simulation.standing import run_standing_diagnostic
+            from deployment.simulation.standing import RootSupport, run_standing_diagnostic
 
             gains = ControllerGains.load(arguments.mjcf, arguments.gains_profile,
                                          policy_path=arguments.policy)
+            support = RootSupport() if arguments.stand_support == "root-spring" else None
             run_standing_diagnostic(simulation, gains, arguments.stand_diagnostic,
-                                    arguments.seconds, arguments.record, arguments.metrics)
+                                    arguments.seconds, arguments.record, arguments.metrics,
+                                    root_support=support)
             return 0
         if streaming:
             print("Space: pause | R: stop reference session | G: ghost | F: follow | Esc: close", flush=True)

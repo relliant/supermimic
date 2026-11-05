@@ -11,7 +11,7 @@ from deployment.common.contract import DEFAULT_JOINT_POSITION, G1_JOINT_NAMES, b
 from deployment.streaming.receiver import ReferenceReceiver
 from deployment.streaming.protocol import ReferencePacket
 from deployment.robot.gains import ControllerGains
-from deployment.simulation.standing import StandingDiagnostic
+from deployment.simulation.standing import RootSupport, StandingDiagnostic
 
 
 class RecordingPolicy:
@@ -257,6 +257,48 @@ def test_standing_diagnostic_fails_fast_on_bad_policy(simulation, mode, phase):
     assert diagnostic.tick <= 2
 
 
+def test_startup_support_is_bounded_released_before_policy_and_recorded(simulation):
+    import mujoco
+
+    gains = replace(ControllerGains.load(simulation.mjcf),
+                    preparation_seconds=0.02, policy_blend_seconds=0.02)
+    support = RootSupport(linear_stiffness=1e6, linear_damping=1e6,
+                          angular_stiffness=1e6, angular_damping=1e6,
+                          maximum_force=7.0, maximum_torque=3.0)
+    root = simulation.mapping.root_body_id
+    simulation.data.qpos[:3] += [0.1, -0.1, 0.05]
+    simulation.data.qvel[:6] = 10
+    mujoco.mj_forward(simulation.model, simulation.data)
+    diagnostic = StandingDiagnostic(simulation, gains, 'robot-startup', 0.04,
+                                    root_support=support)
+    report = diagnostic.run()
+
+    assert report['support']['enabled']
+    assert report['support']['release_time'] == pytest.approx(0.04)
+    assert report['support']['maximum_applied_force'] <= 7.0 + 1e-12
+    assert report['support']['maximum_applied_torque'] <= 3.0 + 1e-12
+    assert report['support']['postrelease_wrench_always_zero']
+    assert report['release_baseline']['time'] == report['support']['release_time']
+    assert report['mujoco_version'] == mujoco.__version__
+    policy_records = [record for record in diagnostic.records
+                      if record['phase'] in ('blend', 'standing')]
+    assert policy_records and not any(record['support_active'] for record in policy_records)
+    assert all(np.count_nonzero(record['external_root_wrench']) == 0
+               for record in policy_records)
+    np.testing.assert_array_equal(simulation.data.xfrc_applied[root], np.zeros(6))
+
+
+def test_direct_policy_has_no_support_or_release(simulation):
+    gains = ControllerGains.load(simulation.mjcf)
+    report = StandingDiagnostic(simulation, gains, 'direct-policy', 0.04).run()
+    assert report['support']['enabled'] is False
+    assert report['support']['release_time'] is None
+    assert report['release_baseline'] is None
+    assert report['phases']['standing']['ticks'] == 2
+    assert report['phases']['standing']['maximum_root_linear_speed'] >= 0
+    assert report['phases']['standing']['maximum_root_angular_speed'] >= 0
+
+
 def test_standing_record_is_bounded_without_stopping_physics(simulation, tmp_path, monkeypatch):
     def unexpected_reset(*args, **kwargs):
         pytest.fail('Standing must not reset physics after initialization')
@@ -273,6 +315,8 @@ def test_standing_record_is_bounded_without_stopping_physics(simulation, tmp_pat
     diagnostic.save_record(path)
     with np.load(path, allow_pickle=False) as records:
         assert records['history'].shape == (2, simulation.policy.history_length, 99)
+        assert records['external_root_wrench'].shape == (2, 6)
+        assert records['support_active'].dtype == np.bool_
         assert len(records['time']) == 2
     with pytest.raises(FileExistsError):
         diagnostic.save_record(path)

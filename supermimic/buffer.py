@@ -21,6 +21,8 @@ FIELDS = {
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str):
+        if T <= 0 or N <= 0:
+            raise ValueError("Replay capacity and environment count must be positive")
         self.T, self.N, self.device = T, N, device
         self.data = {}
         for k, (shape, dt) in FIELDS.items():
@@ -38,8 +40,17 @@ class ReplayBuffer:
         """Map age-ordered time index (0 = oldest) to the storage row."""
         return (self.ptr - self.size + age) % self.T
 
+    def can_sample_windows(self, k: int) -> bool:
+        if k <= 0:
+            raise ValueError("Replay window length must be positive")
+        return self.size >= k
+
     def sample_windows(self, B: int, k: int):
         """k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."""
+        if B <= 0:
+            raise ValueError("Replay batch size must be positive")
+        if not self.can_sample_windows(k):
+            raise RuntimeError(f"Replay has {self.size} steps; collect at least {k} before sampling windows")
         t0 = torch.randint(0, self.size - k + 1, (B,), device=self.device)
         env = torch.randint(0, self.N, (B,), device=self.device)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
@@ -54,6 +65,10 @@ class ReplayBuffer:
 
     def sample_starts(self, B: int, hist: int):
         """Start points for imagination plus the indices of their observation history (oldest first)."""
+        if B <= 0 or hist <= 0:
+            raise ValueError("Replay batch size and history length must be positive")
+        if self.size == 0:
+            raise RuntimeError("Replay is empty; collect transitions before sampling starts")
         age = torch.randint(0, self.size, (B,), device=self.device)
         env = torch.randint(0, self.N, (B,), device=self.device)
         row = self._row(age)

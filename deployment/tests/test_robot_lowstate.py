@@ -13,7 +13,13 @@ from deployment.tests.fake_messages import make_low_cmd, make_low_state
 
 
 def monitor_with_calibration(calibration=None) -> LowStateMonitor:
-    return LowStateMonitor(calibration_wxyz=calibration)
+    return LowStateMonitor(sensor_to_policy_base_wxyz=calibration)
+
+
+def test_lowstate_calibration_alias_rejects_ambiguous_configuration():
+    calibration = np.array([1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="conflicts"):
+        LowStateMonitor(sensor_to_policy_base_wxyz=calibration, calibration_wxyz=calibration)
 
 
 def test_crc_excludes_only_the_trailing_field_and_is_stable():
