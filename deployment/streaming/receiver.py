@@ -117,6 +117,7 @@ def run_stream_simulation(simulation, arguments) -> None:
         # is not a received control tick or an executed robot command.
         simulation.advance()
         simulation.reset()
+    recording = TrajectoryRecorder(simulation.policy) if arguments.record else None
     client = connect_redis(arguments.redis_host, arguments.redis_port, arguments.redis_db)
     controller_lock = arguments.channel + ":controller"
     lock_options = {} if live else {"ex": 3}
@@ -128,7 +129,6 @@ def run_stream_simulation(simulation, arguments) -> None:
     compare_owner = "if redis.call('get', KEYS[1]) == ARGV[1] then return 1 else return 0 end"
     key_events: queue.SimpleQueue[int] = queue.SimpleQueue()
     reports = []
-    recording = TrajectoryRecorder() if arguments.record else None
     segment = total_steps = 0
     step_limit = round(arguments.seconds / CONTROL_DT) if arguments.seconds else None
     paused, follow, show_ghost = arguments.paused, True, not arguments.no_ghost

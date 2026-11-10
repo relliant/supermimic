@@ -154,6 +154,8 @@ class RobotAdapter:
                  monotonic=time.monotonic, perf_counter=time.perf_counter,
                  record_callback=None) -> None:
         self.policy = policy
+        self.observation_schema = policy.observation_schema
+        self.observation_dim = policy.observation_dim
         self.gains = gains
         self.snapshot_supplier = snapshot_supplier
         self.publish_target = publish_target
@@ -364,11 +366,13 @@ class RobotAdapter:
             snapshot.joint_position, snapshot.joint_velocity,
             snapshot.root_quaternion_wxyz, snapshot.angular_velocity_body,
             self.previous_action, self.reference_quaternion(),
-            self.gains.default_joint_position,
+            self.gains.default_joint_position, schema=self.observation_schema,
         )
-        self.history = (initialize_history(observation, self.policy.history_length)
+        self.history = (initialize_history(observation, self.policy.history_length,
+                                           schema=self.observation_schema)
                         if self.history is None
-                        else update_history(self.history, observation))
+                        else update_history(self.history, observation,
+                                            schema=self.observation_schema))
         goal = self._goal()
         record_history = self.history if recording else None
         record_goal = goal if recording else None
@@ -948,11 +952,18 @@ class RunRecorder:
 
     SCHEMA = "supermimic.policy_tick.v2"
 
-    def __init__(self, max_samples: int = 4096, *, metadata: dict | None = None) -> None:
+    def __init__(self, max_samples: int = 4096, *, metadata: dict | None = None,
+                 observation_schema: str = "legacy99", observation_dim: int = 99) -> None:
+        from deployment.common.contract import OBSERVATION_DIMS
         if isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples <= 0:
             raise ValueError("max_samples must be a positive integer")
+        if OBSERVATION_DIMS.get(observation_schema) != observation_dim:
+            raise ValueError("observation schema and dimension do not match")
         self.max_samples = max_samples
+        self.observation_schema = observation_schema
+        self.observation_dim = observation_dim
         self.metadata = {} if metadata is None else dict(metadata)
+        self.metadata.update(observation_schema=observation_schema, observation_dim=observation_dim)
         self.samples: list[dict] = []
         self.dropped_samples = 0
 
@@ -1016,7 +1027,9 @@ class RunRecorder:
             "root_quaternion_wxyz": self._array(samples, "root_quaternion_wxyz", (4,)),
             "angular_velocity_body": self._array(samples, "angular_velocity_body", (3,)),
             "input_previous_action": self._array(samples, "input_previous_action", (ACTION_DIM,)),
-            "observation": self._array(samples, "observation", (99,)),
+            "observation_schema": np.asarray(self.observation_schema),
+            "observation_dim": np.asarray(self.observation_dim, dtype=np.int64),
+            "observation": self._array(samples, "observation", (self.observation_dim,)),
             "raw_action": self._array(samples, "raw_action", (ACTION_DIM,)),
             "unblended_target": self._array(samples, "unblended_target", (JOINT_COUNT,)),
             "target": self._array(samples, "final_target", (JOINT_COUNT,)),
@@ -1025,7 +1038,8 @@ class RunRecorder:
             "dropped_samples": np.asarray(self.dropped_samples, dtype=np.int64),
             "max_samples": np.asarray(self.max_samples, dtype=np.int64),
         }
-        history_shape = next((sample["history"].shape for sample in samples if "history" in sample), (0, 99))
+        history_shape = next((sample["history"].shape for sample in samples if "history" in sample),
+                             (0, self.observation_dim))
         goal_shape = next((sample["goal"].shape for sample in samples if "goal" in sample), (0,))
         arrays["history"] = self._array(samples, "history", history_shape, fill=0.0)
         arrays["goal"] = self._array(samples, "goal", goal_shape, fill=0.0)
@@ -1257,7 +1271,8 @@ def main(argv: list[str] | None = None) -> int:
         import torch
 
         torch.set_num_threads(1)
-        policy = OnnxPolicy(arguments.policy)
+        from deployment.common.contract import OBSERVATION_DIMS
+        policy = OnnxPolicy(arguments.policy, allowed_schemas=tuple(OBSERVATION_DIMS))
         gains = ControllerGains.load(arguments.mjcf, arguments.gains,
                                      policy_path=arguments.policy)
         if arguments.mode == "teleop" and crc_backend() == "python":
@@ -1312,7 +1327,8 @@ def main(argv: list[str] | None = None) -> int:
             "profile_sha256": gains.provenance.get("profile_sha256"),
             "gains": gains.describe(),
             "coordinate_convention": "wxyz quaternion; body-frame gyro; SDK joint order",
-        }) if arguments.record is not None else None)
+        }, observation_schema=policy.observation_schema,
+           observation_dim=policy.observation_dim) if arguments.record is not None else None)
         controller = TeleopController(
             client=client, channel=arguments.channel, receiver=receiver,
             adapter=adapter, monitor=monitor, gains=gains, policy=policy,
@@ -1321,7 +1337,8 @@ def main(argv: list[str] | None = None) -> int:
             seconds=arguments.seconds,
         )
         controller.ownership = ownership
-        print(f"policy {arguments.policy} H={policy.history_length} K={policy.goal_frames}",
+        print(f"policy {arguments.policy} schema={policy.observation_schema} "
+              f"obs={policy.observation_dim} H={policy.history_length} K={policy.goal_frames}",
               flush=True)
         print(f"channel {arguments.channel} redis {arguments.redis_host}:{arguments.redis_port}",
               flush=True)

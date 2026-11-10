@@ -46,7 +46,9 @@ class FakePolicy:
     history_length = 3
     goal_frames = GOAL_FRAMES
 
-    def __init__(self, action=None, *, non_finite=False):
+    def __init__(self, action=None, *, non_finite=False, schema="legacy99"):
+        self.observation_schema = schema
+        self.observation_dim = 93 if schema == "paper93" else 99
         self.action = np.zeros(JOINT_COUNT) if action is None else np.asarray(action, dtype=float)
         self.non_finite = non_finite
         self.calls = 0
@@ -439,6 +441,49 @@ def test_zero_duration_handover_stays_pending_until_success(gains, failure):
     built.adapter.snapshot_supplier = supplier
     assert built.advance(None) == PHASE_STANDING
     assert built.controller.input_ready
+
+
+def test_paper93_robot_adapter_builds_and_rolls_93d_history(gains):
+    policy = FakePolicy(schema="paper93")
+    built = Harness(gains, policy=policy)
+    packet = start_packet()
+    built.advance(packet.encode())
+    built.adapter.mode = "policy"
+    built.frame(packet)
+    built.state.position[:] = 0.1
+    built.frame(packet)
+    assert [history.shape for history in policy.histories] == [(3, 93), (3, 93)]
+    np.testing.assert_array_equal(policy.histories[1][:-1], policy.histories[0][1:])
+    assert built.adapter.observation_schema == "paper93"
+    assert built.adapter.observation_dim == 93
+
+
+def test_paper93_run_recorder_serializes_schema_shaped_policy_inputs(gains, tmp_path):
+    policy = FakePolicy(schema="paper93")
+    recorder = RunRecorder(max_samples=4, observation_schema="paper93", observation_dim=93)
+    built = Harness(gains, policy=policy, recorder=recorder)
+    packet = start_packet()
+    built.advance(packet.encode())
+    built.adapter.mode = "policy"
+    built.frame(packet)
+    sample = recorder.samples[-1]
+    assert sample["observation"].shape == (93,)
+    assert sample["history"].shape == (3, 93)
+    path = tmp_path / "paper93-ticks.npz"
+    recorder.save(path)
+    with np.load(path, allow_pickle=False) as data:
+        assert data["observation"].shape[1:] == (93,)
+        assert data["history"].shape[1:] == (3, 93)
+
+
+def test_empty_run_recorder_saves_without_policy_ticks(tmp_path):
+    recorder = RunRecorder(max_samples=2)
+    path = tmp_path / "empty-run.npz"
+    recorder.save(path)
+    with np.load(path, allow_pickle=False) as data:
+        assert data["schema"].item() == RunRecorder.SCHEMA
+        assert data["time"].shape == (0,)
+        assert data["dropped_samples"].item() == 0
 
 
 def test_same_cycle_recorder_is_bounded_immutable_and_replayable(gains, tmp_path):

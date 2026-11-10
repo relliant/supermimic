@@ -136,6 +136,36 @@ def test_policy_check_reports_the_exported_shape():
     assert "finite action" in checks[0].detail
 
 
+def test_paper93_policy_preflight_is_transport_free(monkeypatch):
+    from deployment.simulation import sim2sim
+    from deployment.streaming import protocol
+
+    class FakePaperPolicy:
+        history_length = 5
+        goal_frames = 3
+        observation_schema = "paper93"
+        observation_dim = 93
+
+        def __init__(self, path, **kwargs):
+            assert set(kwargs["allowed_schemas"]) == {"paper93", "legacy99"}
+
+        def infer(self, history, goal):
+            assert history.shape == (5, 93)
+            assert goal.shape == (3 * 73,)
+            return np.zeros(29, dtype=np.float32)
+
+    def forbid_transport(*args, **kwargs):
+        pytest.fail("paper93 preflight attempted transport access")
+
+    monkeypatch.setattr(sim2sim, "OnnxPolicy", FakePaperPolicy)
+    monkeypatch.setattr(protocol, "connect_redis", forbid_transport)
+    monkeypatch.setattr(lowstate.LowStateMonitor, "attach", forbid_transport)
+    monkeypatch.setattr(control_module, "take_ownership", forbid_transport)
+    checks = preflight._check_policy(Path(POLICY))
+    assert checks[0].status == preflight.OK
+    assert "schema=paper93 obs=93 H=5 K=3" in checks[0].detail
+
+
 @pytest.mark.parametrize("failure", ["runtime", "nonfinite", "shape"])
 def test_policy_check_exercises_inference_and_rejects_bad_results(monkeypatch, failure):
     from deployment.simulation import sim2sim
@@ -143,8 +173,10 @@ def test_policy_check_exercises_inference_and_rejects_bad_results(monkeypatch, f
     class FakePolicy:
         history_length = 2
         goal_frames = 4
+        observation_schema = "legacy99"
+        observation_dim = 99
 
-        def __init__(self, path):
+        def __init__(self, path, **kwargs):
             pass
 
         def infer(self, history, goal):

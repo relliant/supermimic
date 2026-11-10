@@ -245,6 +245,38 @@ def test_motion_resampling_gradients_and_goals_match_original(motion_csv, origin
     np.testing.assert_array_equal(goals[0, 0, 44:73], reference[1, 36:65] * np.float32(0.1))
 
 
+def test_paper93_is_legacy_prefix_and_ignores_reference():
+    arguments = (
+        np.linspace(-0.3, 0.4, 29, dtype=np.float32),
+        np.linspace(0.2, -0.1, 29, dtype=np.float32),
+        np.array([0.9, 0.1, -0.2, 0.3], dtype=np.float32),
+        np.array([0.4, -0.5, 0.6], dtype=np.float32),
+        np.linspace(-1, 1, 29, dtype=np.float32),
+    )
+    default = np.linspace(-0.2, 0.2, 29, dtype=np.float32)
+    legacy = contract.build_observation(*arguments, np.array([1, 0, 0, 0]), default)
+    paper = contract.build_observation(*arguments, None, default, schema="paper93")
+    changed = contract.build_observation(*arguments, np.zeros((7, 2)), default, schema="paper93")
+    np.testing.assert_allclose(paper, legacy[:93], rtol=0, atol=1e-6)
+    np.testing.assert_array_equal(changed, paper)
+
+
+@pytest.mark.parametrize("schema,width", [("paper93", 93), ("legacy99", 99)])
+def test_schema_history_is_oldest_to_newest(schema, width):
+    initial = np.arange(width, dtype=np.float32)
+    history = contract.initialize_history(initial, 3, schema=schema)
+    updated = contract.update_history(history, initial + 1, schema=schema)
+    assert updated.shape == (3, width)
+    np.testing.assert_array_equal(updated[:-1], history[1:])
+    np.testing.assert_array_equal(updated[-1], initial + 1)
+    assert not np.shares_memory(updated, history)
+
+
+def test_unknown_observation_schema_rejected():
+    with pytest.raises(ValueError, match="observation schema"):
+        contract.initialize_history(np.zeros(93), 2, schema="unknown")
+
+
 def test_future_endpoint_and_history_semantics():
     np.testing.assert_array_equal(contract.future_frames(np.array([0, 2, 3]), 4, 3), [[1, 2, 3], [3, 3, 3], [3, 3, 3]])
     initial = np.arange(99, dtype=np.float32)

@@ -7,21 +7,26 @@ from deployment.common import contract
 from deployment.robot import features
 
 
-def test_observation_and_history_match_training_contract():
+@pytest.mark.parametrize("schema,dimension", [("legacy99", 99), ("paper93", 93)])
+def test_observation_and_history_match_training_contract(schema, dimension):
     generator = np.random.default_rng(2468)
     for _ in range(64):
         arguments = [generator.normal(size=width).astype(np.float32)
                      for width in (29, 29, 4, 3, 29, 4, 29)]
-        expected = contract.build_observation(*arguments)
-        actual = features.build_observation(*arguments)
-        assert actual.dtype == np.float32
+        reference = arguments[5] if schema == "legacy99" else None
+        call = (*arguments[:5], reference, arguments[6])
+        expected = contract.build_observation(*call, schema=schema)
+        actual = features.build_observation(*call, schema=schema)
+        assert actual.shape == (dimension,) and actual.dtype == np.float32
         np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
-        history = features.initialize_history(actual, 10)
-        np.testing.assert_array_equal(history, contract.initialize_history(actual, 10))
-        next_observation = generator.normal(size=99).astype(np.float32)
+        history = features.initialize_history(actual, 10, schema=schema)
+        np.testing.assert_array_equal(
+            history, contract.initialize_history(actual, 10, schema=schema))
+        next_observation = generator.normal(size=dimension).astype(np.float32)
         original = history.copy()
-        np.testing.assert_array_equal(features.update_history(history, next_observation),
-                                      contract.update_history(history, next_observation))
+        np.testing.assert_array_equal(
+            features.update_history(history, next_observation, schema=schema),
+            contract.update_history(history, next_observation, schema=schema))
         np.testing.assert_array_equal(history, original)
 
 

@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from deployment.common.contract import ACTION_DIM, GOAL_FRAME_DIM, OBSERVATION_DIM
+from deployment.common.contract import (
+    ACTION_DIM, GOAL_FRAME_DIM, LEGACY_OBSERVATION_SCHEMA, OBSERVATION_DIM,
+    observation_dim,
+)
 
 
 def _finite_array(values, shape: tuple[int, ...], name: str) -> np.ndarray:
@@ -40,34 +43,41 @@ def _rotation_matrices(quaternions: np.ndarray) -> np.ndarray:
 
 def build_observation(joint_position, joint_velocity, root_quaternion_wxyz,
                       angular_velocity_body, previous_action,
-                      reference_quaternion_wxyz, default_joint_position) -> np.ndarray:
-    """Unscaled 99D observation, including row-major first-two-column rotation."""
+                      reference_quaternion_wxyz, default_joint_position, *,
+                      schema: str = LEGACY_OBSERVATION_SCHEMA) -> np.ndarray:
+    """Unscaled paper93 or legacy99 observation."""
+    dimension = observation_dim(schema)
     position = _finite_array(joint_position, (ACTION_DIM,), "joint_position")
     velocity = _finite_array(joint_velocity, (ACTION_DIM,), "joint_velocity")
     angular_velocity = _finite_array(angular_velocity_body, (3,), "angular_velocity_body")
     action = _finite_array(previous_action, (ACTION_DIM,), "previous_action")
     default_position = _finite_array(default_joint_position, (ACTION_DIM,), "default_joint_position")
     quaternion = _finite_array(root_quaternion_wxyz, (4,), "root_quaternion_wxyz")
-    reference = _finite_array(reference_quaternion_wxyz, (4,), "reference_quaternion_wxyz")
     rotation = _rotation_matrices(quaternion)
-    relative_rotation = rotation.T @ _rotation_matrices(reference)
-    return np.concatenate((position - default_position, velocity, angular_velocity,
-                           -rotation[2], action, relative_rotation[:, :2].reshape(6)))
+    values = [position - default_position, velocity, angular_velocity, -rotation[2], action]
+    if dimension == OBSERVATION_DIM:
+        reference = _finite_array(reference_quaternion_wxyz, (4,), "reference_quaternion_wxyz")
+        values.append((rotation.T @ _rotation_matrices(reference))[:, :2].reshape(6))
+    return np.concatenate(values)
 
 
-def initialize_history(observation, history_length: int) -> np.ndarray:
-    features = _finite_array(observation, (OBSERVATION_DIM,), "observation")
+def initialize_history(observation, history_length: int, *,
+                       schema: str = LEGACY_OBSERVATION_SCHEMA) -> np.ndarray:
+    dimension = observation_dim(schema)
+    features = _finite_array(observation, (dimension,), "observation")
     if isinstance(history_length, bool) or not isinstance(history_length, int) or history_length < 1:
         raise ValueError("history_length must be a positive integer")
     return np.repeat(features[None], history_length, axis=0)
 
 
-def update_history(history, observation) -> np.ndarray:
-    features = _finite_array(observation, (OBSERVATION_DIM,), "observation")
+def update_history(history, observation, *,
+                   schema: str = LEGACY_OBSERVATION_SCHEMA) -> np.ndarray:
+    dimension = observation_dim(schema)
+    features = _finite_array(observation, (dimension,), "observation")
     previous = np.asarray(history, dtype=np.float32)
     if (previous.ndim != 2 or previous.shape[0] < 1
-            or previous.shape[1] != OBSERVATION_DIM or not np.isfinite(previous).all()):
-        raise ValueError("history must contain finite [H, 99] features")
+            or previous.shape[1] != dimension or not np.isfinite(previous).all()):
+        raise ValueError(f"history must contain finite [H, {dimension}] features")
     return np.concatenate((previous[1:], features[None]), axis=0)
 
 

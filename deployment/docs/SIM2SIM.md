@@ -53,6 +53,31 @@ history and goal horizon are read from the checkpoint, not hardcoded in the runn
 The old `--motion ... --mjcf ... --output BUNDLE_DIRECTORY` invocation still
 creates a complete reference bundle for the C++/DDS deployment path.
 
+## paper93 standalone policy support
+
+The existing sim2sim and Python robot entry points recognize both the legacy99
+`[batch,H,99]` contract and the standalone paper93 `[batch,H,93]` contract. The
+paper93 artifact must carry strict `supermimic` metadata and consistent dynamic
+batch axes; inference still uses batch 1. It is intentionally **not** compatible
+with the schema-v1 deployment bundle/native exporter contract.
+
+Offline paper93 playback uses the same entry point:
+
+```bash
+.venv/bin/python -m deployment.sim2sim \
+  --policy checkpoints/1105_aligned_bones_seed/policy_paper93.onnx \
+  --motion data/lafan1_g1/walk1_subject1.csv \
+  --src-fps 30 --mjcf data/g1_description/g1_29dof.xml \
+  --visual-hands none --headless --no-realtime --seconds 10
+```
+
+Use `--src-fps 30` for existing LAFAN CSVs and `--src-fps 120` for converted
+SOMA CSVs. Observation width does not determine source FPS. The current paper93
+model uses the stationary synthetic tail default, so do not add the legacy
+`--hold-final-velocity` option. Supporting the software path does not constitute
+hardware safety validation; keep offline preflight, standing diagnostics, arming,
+and the existing safety state machine.
+
 ## 2. Start the model first, then send a motion
 
 Use a local Redis server (`redis-cli ping` should return `PONG`). If none is

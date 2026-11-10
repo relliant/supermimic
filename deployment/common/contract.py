@@ -23,6 +23,13 @@ from supermimic.rotations import mat_to_6d, quat_slerp, quat_to_mat, so3_log, ya
 SCHEMA_VERSION = 1
 CONTROL_DT = 0.02
 OBSERVATION_DIM = 99
+PAPER_OBSERVATION_DIM = 93
+LEGACY_OBSERVATION_SCHEMA = "legacy99"
+PAPER_OBSERVATION_SCHEMA = "paper93"
+OBSERVATION_DIMS = {
+    LEGACY_OBSERVATION_SCHEMA: OBSERVATION_DIM,
+    PAPER_OBSERVATION_SCHEMA: PAPER_OBSERVATION_DIM,
+}
 ACTION_DIM = 29
 REFERENCE_DIM = 71
 GOAL_FRAME_DIM = 73
@@ -99,6 +106,13 @@ def positive_integer(value: Any, name: str) -> int:
     return int(value)
 
 
+def observation_dim(schema: str) -> int:
+    try:
+        return OBSERVATION_DIMS[schema]
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"observation schema must be one of {tuple(OBSERVATION_DIMS)}, got {schema!r}") from error
+
+
 def build_observation(
     joint_position: Any,
     joint_velocity: Any,
@@ -107,27 +121,26 @@ def build_observation(
     previous_action: Any,
     reference_quaternion_wxyz: Any,
     default_joint_position: Any,
+    *,
+    schema: str = LEGACY_OBSERVATION_SCHEMA,
 ) -> torch.Tensor | np.ndarray:
-    """Build the *unscaled*, noise-free 99D training observation (zero xi).
-
-    ``OBS_SCALE`` is declared but never applied in the training/evaluation
-    source. In particular, do not multiply joint velocity by 0.1 or angular
-    velocity by 0.25 here; the policy contains the checkpoint's RunningNorm.
-    """
+    """Build an unscaled, noise-free paper93 or legacy99 observation (zero xi)."""
+    dimension = observation_dim(schema)
     position = _as_tensor(joint_position, "joint_position", ACTION_DIM)
     device = position.device
     velocity = _as_tensor(joint_velocity, "joint_velocity", ACTION_DIM, device)
     quaternion = _quaternion(root_quaternion_wxyz, "root_quaternion_wxyz", device)
     angular_velocity = _as_tensor(angular_velocity_body, "angular_velocity_body", 3, device)
     action = _as_tensor(previous_action, "previous_action", ACTION_DIM, device)
-    reference_quaternion = _quaternion(reference_quaternion_wxyz, "reference_quaternion_wxyz", device)
     default_position = _as_tensor(default_joint_position, "default_joint_position", ACTION_DIM, device)
     rotation = quat_to_mat(quaternion)
-    relative_rotation = rotation.transpose(-1, -2) @ quat_to_mat(reference_quaternion)
-    batch_shape = torch.broadcast_shapes(
-        position.shape[:-1], velocity.shape[:-1], quaternion.shape[:-1], angular_velocity.shape[:-1],
-        action.shape[:-1], reference_quaternion.shape[:-1], default_position.shape[:-1],
-    )
+    batch_inputs = [position, velocity, quaternion, angular_velocity, action, default_position]
+    relative = []
+    if dimension == OBSERVATION_DIM:
+        reference_quaternion = _quaternion(reference_quaternion_wxyz, "reference_quaternion_wxyz", device)
+        batch_inputs.append(reference_quaternion)
+        relative = [mat_to_6d(rotation.transpose(-1, -2) @ quat_to_mat(reference_quaternion))]
+    batch_shape = torch.broadcast_shapes(*(value.shape[:-1] for value in batch_inputs))
     observation = torch.cat(
         (
             (position - default_position).expand(*batch_shape, ACTION_DIM),
@@ -135,27 +148,31 @@ def build_observation(
             angular_velocity.expand(*batch_shape, 3),
             (-rotation[..., 2, :]).expand(*batch_shape, 3),
             action.expand(*batch_shape, ACTION_DIM),
-            mat_to_6d(relative_rotation).expand(*batch_shape, 6),
+            *(value.expand(*batch_shape, 6) for value in relative),
         ),
         dim=-1,
     )
     return _return_like(observation, joint_position)
 
 
-def initialize_history(observation: Any, history_length: int) -> torch.Tensor | np.ndarray:
+def initialize_history(observation: Any, history_length: int, *,
+                       schema: str = LEGACY_OBSERVATION_SCHEMA) -> torch.Tensor | np.ndarray:
     """Repeat the first observation across history, oldest to newest."""
     length = positive_integer(history_length, "history_length")
-    features = _as_tensor(observation, "observation", OBSERVATION_DIM)
-    history = features.unsqueeze(-2).expand(*features.shape[:-1], length, OBSERVATION_DIM).clone()
+    dimension = observation_dim(schema)
+    features = _as_tensor(observation, "observation", dimension)
+    history = features.unsqueeze(-2).expand(*features.shape[:-1], length, dimension).clone()
     return _return_like(history, observation)
 
 
-def update_history(history: Any, observation: Any) -> torch.Tensor | np.ndarray:
+def update_history(history: Any, observation: Any, *,
+                   schema: str = LEGACY_OBSERVATION_SCHEMA) -> torch.Tensor | np.ndarray:
     """Drop the oldest row and append one observation; never modify the input."""
-    previous = _as_tensor(history, "history", OBSERVATION_DIM)
-    current = _as_tensor(observation, "observation", OBSERVATION_DIM, previous.device)
+    dimension = observation_dim(schema)
+    previous = _as_tensor(history, "history", dimension)
+    current = _as_tensor(observation, "observation", dimension, previous.device)
     if previous.ndim < 2 or previous.shape[-2] < 1 or previous.shape[:-2] != current.shape[:-1]:
-        raise ValueError("history must have shape [..., H, 99] matching observation [..., 99]")
+        raise ValueError(f"history must have shape [..., H, {dimension}] matching observation")
     return _return_like(torch.cat((previous[..., 1:, :], current.unsqueeze(-2)), dim=-2), history)
 
 

@@ -21,7 +21,8 @@ import time
 import numpy as np
 
 from deployment.common.contract import (
-    ACTION_DIM, CONTROL_DT, GOAL_FRAME_DIM, OBSERVATION_DIM,
+    ACTION_DIM, CONTROL_DT, GOAL_FRAME_DIM, LEGACY_OBSERVATION_SCHEMA,
+    OBSERVATION_DIMS, PAPER_OBSERVATION_SCHEMA,
     build_goals, build_observation, initialize_history, load_reference,
     robot_parameters, sha256_file, update_history,
 )
@@ -33,11 +34,14 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 class OnnxPolicy:
-    """Strict fixed-batch SuperMimic CPU inference, including frozen normalization."""
+    """Strict SuperMimic CPU inference with fixed or consistently dynamic batch."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, allowed_schemas=(LEGACY_OBSERVATION_SCHEMA,)):
         import onnxruntime
 
+        allowed = tuple(allowed_schemas)
+        if not allowed or any(schema not in OBSERVATION_DIMS for schema in allowed):
+            raise ValueError(f"allowed_schemas must contain known schemas: {tuple(OBSERVATION_DIMS)}")
         options = onnxruntime.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
@@ -49,20 +53,72 @@ class OnnxPolicy:
         outputs = self.session.get_outputs()
         if set(inputs) != {"obs_hist", "goal"} or len(outputs) != 1 or outputs[0].name != "action":
             raise ValueError("Expected ONNX inputs obs_hist, goal and one output action")
-        history_shape = inputs["obs_hist"].shape
-        goal_shape = inputs["goal"].shape
-        if (len(history_shape) != 3 or history_shape[0] != 1 or history_shape[2] != OBSERVATION_DIM
-                or type(history_shape[1]) is not int or history_shape[1] < 1):
-            raise ValueError("obs_hist must have a fixed shape [1, H, 99] with H > 0")
-        if (len(goal_shape) != 2 or goal_shape[0] != 1 or type(goal_shape[1]) is not int
+        history_shape, goal_shape, action_shape = inputs["obs_hist"].shape, inputs["goal"].shape, outputs[0].shape
+        if (len(history_shape) != 3 or type(history_shape[1]) is not int or history_shape[1] < 1
+                or type(history_shape[2]) is not int or history_shape[2] not in OBSERVATION_DIMS.values()):
+            raise ValueError("obs_hist must have shape [batch, H, 93|99] with fixed H > 0")
+        if (len(goal_shape) != 2 or type(goal_shape[1]) is not int
                 or goal_shape[1] < GOAL_FRAME_DIM or goal_shape[1] % GOAL_FRAME_DIM):
-            raise ValueError("goal must have a fixed shape [1, 73*K] with K > 0")
-        if outputs[0].shape != [1, ACTION_DIM]:
-            raise ValueError("action must have shape [1, 29]")
+            raise ValueError("goal must have shape [batch, 73*K] with fixed K > 0")
+        if len(action_shape) != 2 or action_shape[1] != ACTION_DIM:
+            raise ValueError("action must have shape [batch, 29]")
+        batch_axes = (history_shape[0], goal_shape[0], action_shape[0])
+        fixed_batch = all(type(axis) is int and axis == 1 for axis in batch_axes)
+        dynamic_batch = all(isinstance(axis, str) and axis and axis == batch_axes[0] for axis in batch_axes)
+        if not (fixed_batch or dynamic_batch):
+            raise ValueError("Policy batch axes must all be fixed 1 or the same dynamic symbol")
         if any(tensor.type != "tensor(float)" for tensor in [*inputs.values(), *outputs]):
             raise ValueError("All policy inputs and outputs must be float32 tensors")
+        self.observation_dim = history_shape[2]
+        self.observation_schema = next(schema for schema, width in OBSERVATION_DIMS.items()
+                                       if width == self.observation_dim)
         self.history_length = history_shape[1]
         self.goal_frames = goal_shape[1] // GOAL_FRAME_DIM
+        if self.observation_schema not in allowed:
+            raise ValueError(f"Policy schema {self.observation_schema!r} is not enabled")
+        raw_metadata = self.session.get_modelmeta().custom_metadata_map.get("supermimic")
+        metadata = None
+        if raw_metadata is not None:
+            try:
+                metadata = json.loads(raw_metadata)
+            except (json.JSONDecodeError, TypeError) as error:
+                raise ValueError("supermimic metadata must be valid JSON") from error
+            if not isinstance(metadata, dict):
+                raise ValueError("supermimic metadata must be a JSON object")
+        if self.observation_schema == PAPER_OBSERVATION_SCHEMA and metadata is None:
+            raise ValueError("paper93 policies require explicit supermimic metadata")
+        expected = {
+            "observation_dim": self.observation_dim, "history_length": self.history_length,
+            "goal_frames": self.goal_frames, "goal_dim": goal_shape[1], "action_dim": ACTION_DIM,
+            "control_dt": CONTROL_DT, "history_order": "oldest_to_newest",
+            "export_dtype": "float32",
+        }
+        for name, value in expected.items():
+            if metadata is not None and name in metadata and metadata[name] != value:
+                raise ValueError(f"supermimic metadata {name} conflicts with ONNX contract")
+        if metadata is not None and "observation_schema" in metadata \
+                and metadata["observation_schema"] != self.observation_schema:
+            raise ValueError("supermimic metadata observation_schema conflicts with ONNX contract")
+        if metadata is not None and metadata.get("observation_schema", self.observation_schema) not in OBSERVATION_DIMS:
+            raise ValueError("supermimic metadata has unknown observation_schema")
+        graph_batch_axis = "dynamic" if dynamic_batch else "fixed1"
+        if metadata is not None and "batch_axis" in metadata \
+                and metadata["batch_axis"] != graph_batch_axis:
+            raise ValueError("supermimic metadata batch_axis conflicts with ONNX contract")
+        if self.observation_schema == PAPER_OBSERVATION_SCHEMA:
+            required = {
+                **expected, "observation_schema": PAPER_OBSERVATION_SCHEMA,
+                "artifact_type": "standalone_supermimic_policy",
+                "deployment_schema_v1_compatible": False,
+                "normalization": "embedded; feed unnormalized observations and goals",
+            }
+            for name, value in required.items():
+                if metadata.get(name) != value:
+                    raise ValueError(f"paper93 metadata {name} must equal {value!r}")
+            if metadata.get("batch_axis") != graph_batch_axis:
+                raise ValueError(f"paper93 metadata batch_axis must equal {graph_batch_axis!r}")
+        self.metadata = metadata
+        self.dynamic_batch = dynamic_batch
 
     def infer(self, history: np.ndarray, goal: np.ndarray) -> np.ndarray:
         action = self.session.run(["action"], {
@@ -178,9 +234,12 @@ class PolicySimulation:
             self.data.qpos[mapping.qpos_addresses], self.data.qvel[mapping.dof_addresses],
             self.data.xquat[mapping.root_body_id], body_velocity[:3], self.previous_action,
             self.clip.reference[self.frame, 3:7], self.physics.default_joint_position,
+            schema=self.policy.observation_schema,
         )
-        self.history = (initialize_history(observation, self.policy.history_length) if self.history is None
-                        else update_history(self.history, observation))
+        self.history = (initialize_history(observation, self.policy.history_length,
+                                           schema=self.policy.observation_schema) if self.history is None
+                        else update_history(self.history, observation,
+                                            schema=self.policy.observation_schema))
         inference_start = time.perf_counter()
         action = self.policy.infer(self.history, self.clip.goals[self.frame])
         self.inference_seconds.append(time.perf_counter() - inference_start)
@@ -243,6 +302,8 @@ class PolicySimulation:
             "policy_sha256": self.policy_sha256, "motion_sha256": self.motion_sha256,
             "mjcf": str(self.mjcf), "mjcf_sha256": self.mjcf_sha256,
             "control_dt": CONTROL_DT, "physics_dt": PHYSICS_DT,
+            "observation_schema": self.policy.observation_schema,
+            "observation_dim": self.policy.observation_dim,
             "physics": "MuJoCo explicit effort-clipped PD; self-collision disabled",
             "control_steps": self.sample_count, "simulation_seconds": float(self.data.time),
             "reference_exhausted": self.finished,
@@ -258,7 +319,9 @@ class PolicySimulation:
 class TrajectoryRecorder:
     """Control-rate actual/reference states; clip resets have explicit segment IDs."""
 
-    def __init__(self):
+    def __init__(self, policy: OnnxPolicy):
+        self.observation_schema = policy.observation_schema
+        self.observation_dim = policy.observation_dim
         self.samples: list[tuple] = []
 
     def append(self, simulation: PolicySimulation, segment: int, total_steps: int, reference_sequence: int = -1,
@@ -276,15 +339,18 @@ class TrajectoryRecorder:
         ))
 
     def save(self, path: Path) -> None:
+        names = (
+            "segment", "time", "clip", "frame", "root_pose_wxyz", "joint_position", "reference", "action",
+            "reference_sequence", "source_sequence", "reference_time", "source_time", "holding",
+        )
         columns = list(zip(*self.samples))
         with path.open("xb") as stream:
-            np.savez_compressed(stream, **{
-                name: np.asarray(values) for name, values in zip(
-                    ("segment", "time", "clip", "frame", "root_pose_wxyz", "joint_position", "reference", "action",
-                     "reference_sequence", "source_sequence", "reference_time", "source_time", "holding"),
-                    columns,
-                )
-            })
+            arrays = {name: np.asarray(values) for name, values in zip(names, columns)}
+            if not self.samples:
+                arrays.update({name: np.asarray([]) for name in names})
+            arrays["observation_schema"] = np.asarray(self.observation_schema)
+            arrays["observation_dim"] = np.asarray(self.observation_dim, dtype=np.int64)
+            np.savez_compressed(stream, **arrays)
 
 
 class VideoRecorder:
@@ -431,13 +497,14 @@ def main(argv: list[str] | None = None) -> int:
         import torch
 
         torch.set_num_threads(1)
-        policy = OnnxPolicy(arguments.policy)
+        policy = OnnxPolicy(arguments.policy, allowed_schemas=tuple(OBSERVATION_DIMS))
         clip = (MotionClip.load(clip_paths[clip_index], policy.goal_frames, arguments.src_fps,
                                 arguments.hold_final_velocity)
                 if not streaming and not arguments.stand_diagnostic else None)
         simulation = PolicySimulation(policy, arguments.mjcf, clip,
                                       hand_visuals=resolve_cli_choice(arguments.visual_hands))
-        print(f"ONNX CPU | H={policy.history_length} K={policy.goal_frames} | {simulation.clip.name}", flush=True)
+        print(f"ONNX CPU | schema={policy.observation_schema} obs={policy.observation_dim} "
+              f"H={policy.history_length} K={policy.goal_frames} | {simulation.clip.name}", flush=True)
         if arguments.stand_diagnostic:
             from deployment.robot.gains import ControllerGains
             from deployment.simulation.standing import RootSupport, run_standing_diagnostic
@@ -469,7 +536,7 @@ def run_simulation(simulation: PolicySimulation, clip_paths: list[Path], clip_in
     import mujoco
 
     key_events: queue.SimpleQueue[int] = queue.SimpleQueue()
-    recording = TrajectoryRecorder() if arguments.record else None
+    recording = TrajectoryRecorder(simulation.policy) if arguments.record else None
     reports = []
     segment = total_steps = 0
     paused, show_ghost, follow = arguments.paused, not arguments.no_ghost, True

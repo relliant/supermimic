@@ -497,7 +497,10 @@ class StandingDiagnostic:
                 ([False, False] if record["foot_contacts"] is None else record["foot_contacts"])
                 for record in self.records], dtype=bool),
             "history_valid": np.asarray([record["history"] is not None for record in self.records]),
-            "history": np.asarray([np.zeros((self.simulation.policy.history_length, 99), dtype=np.float32)
+            "observation_schema": np.asarray(self.simulation.policy.observation_schema),
+            "observation_dim": np.asarray(self.simulation.policy.observation_dim, dtype=np.int64),
+            "history": np.asarray([np.zeros((self.simulation.policy.history_length,
+                                             self.simulation.policy.observation_dim), dtype=np.float32)
                                    if record["history"] is None else record["history"] for record in self.records]),
         }
         with path.open("xb") as stream:

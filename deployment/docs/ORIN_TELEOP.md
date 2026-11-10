@@ -607,6 +607,24 @@ should follow the operator's motion.
 
 ## 8. Controller: shadow first, then teleoperation
 
+The Python controller accepts legacy99 models and the metadata-declared standalone
+paper93 model at `checkpoints/1105_aligned_bones_seed/policy_paper93.onnx`. First
+run the pure offline check (it creates no DDS participant, Redis connection, or
+command publisher):
+
+```bash
+.venv/bin/python -m deployment.teleop_g1 --check --check-no-render \
+  --policy checkpoints/1105_aligned_bones_seed/policy_paper93.onnx \
+  --mjcf data/g1_description/g1_29dof.xml \
+  --gains deployment/config/g1_gains.json
+```
+
+Then perform the transport-free standing diagnostic described in the sim2sim
+documentation before considering shadow mode. Do not replace the established
+legacy model path by default, skip arming/preparation, or interpret successful
+schema/preflight checks as hardware safety certification. The paper93 artifact is
+standalone and is not a schema-v1 native deployment bundle.
+
 ### Shadow (default, publishes nothing)
 
 ```bash

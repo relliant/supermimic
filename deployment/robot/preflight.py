@@ -201,12 +201,12 @@ def _check_policy(policy: Path | None) -> list[Check]:
     try:
         import numpy as np
 
-        from deployment.common.contract import ACTION_DIM, GOAL_FRAME_DIM, OBSERVATION_DIM
+        from deployment.common.contract import ACTION_DIM, GOAL_FRAME_DIM, OBSERVATION_DIMS
         from deployment.simulation.sim2sim import OnnxPolicy
 
-        loaded = OnnxPolicy(policy)
+        loaded = OnnxPolicy(policy, allowed_schemas=tuple(OBSERVATION_DIMS))
         # Synthetic inputs exercise the runtime only; no action leaves this process.
-        history = np.zeros((loaded.history_length, OBSERVATION_DIM), dtype=np.float32)
+        history = np.zeros((loaded.history_length, loaded.observation_dim), dtype=np.float32)
         goal = np.zeros(loaded.goal_frames * GOAL_FRAME_DIM, dtype=np.float32)
         started_at = time.perf_counter()
         action = loaded.infer(history, goal)
@@ -215,8 +215,9 @@ def _check_policy(policy: Path | None) -> list[Check]:
             raise ValueError(f"Expected {ACTION_DIM} finite action values, got {action!r}")
     except Exception as error:  # noqa: BLE001
         return [_fail("onnx", f"{type(error).__name__}: {error}")]
-    return [_ok("onnx", f"H={loaded.history_length} K={loaded.goal_frames} "
-                        f"loaded from {policy.name}; finite action, first inference {elapsed_ms:.2f} ms")]
+    return [_ok("onnx", f"schema={loaded.observation_schema} obs={loaded.observation_dim} "
+                        f"H={loaded.history_length} K={loaded.goal_frames} loaded from {policy.name}; "
+                        f"finite action, first inference {elapsed_ms:.2f} ms")]
 
 
 def _check_gains(mjcf: Path, profile: Path | None, policy: Path | None) -> Check:
