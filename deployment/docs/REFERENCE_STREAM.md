@@ -35,22 +35,33 @@ ACKed before the first control tick; ordinary receipt/sequence changes do not
 clock physics. Overlapping rows are merged on a fixed session grid, duplicates
 and out-of-order packet sequences are ignored, discontinuities require rearming.
 
-The independent 50 Hz control tick selects current + K future rows, then runs
-ten 2 ms physics substeps with fresh feedback/history/action inference. A short
-underrun holds the last complete **reference window** and reference cursor,
-while control continues. After the hold budget (default 0.12 s), source timeout
-(0.5 s), excessive delay (1 s), or excessive control/render latency (0.15 s),
-the simulation freezes and requires a new session. These are not hardware
-safety guarantees. Viewer live pause disarms and clears the reference cache;
-resuming requires a newly filled source buffer and explicit A rearm.
+Before live packets are accepted, simulation grounds the actual G1 foot collision
+spheres once, immediately runs the standing policy, and advertises
+`input_ready=true` only after a finite policy target and physics tick. This direct
+strategy is simulation-only; robot preparation and local `s` confirmation remain
+unchanged. Producers fail closed when `input_ready` is absent, so live-v2 sender
+and controller must be upgraded together.
+
+The independent 50 Hz control tick selects current + K future rows, then one
+MuJoCo plant owner runs exactly ten 2 ms effort-clipped PD substeps with fresh
+feedback/history/action inference. An underrun holds the last complete
+**reference window** and reference cursor while control and physics continue;
+live source age and reference delay are diagnostics, not stop deadlines. Excessive
+control/render latency can still disarm the session. Viewer live pause stops both
+physics and simulation lifecycle time, disarms and clears the reference cache;
+resuming does not catch up and requires a newly filled buffer plus explicit A.
 
 Live status includes `stream_mode`, source age, reference delay, buffer depth,
 held/control-step counts and control frequency. Recording adds `source_sequence`,
 `source_time`, `reference_time`, and `holding`. `reference_time` is the time of
 window row zero; the actual state/reference recorded after physics uses row one.
 
-The receiver performs a discarded simulation-only warm-up and full reset before
-advertising readiness; this is not a source packet or a counted control tick.
+The receiver performs discarded inference-only warm-up before formal control.
+The physical model is initialized once. Live start/session ACK updates logical
+reference state only and never rewrites qpos, qvel, or MuJoCo time. The first
+session uses the profile's preparation ramp (3 s currently); later sessions use
+the reentry ramp (2 s currently) and reject only joint error strictly above the
+configured 0.35 rad threshold.
 
 ## Version-1 CSV/ACK mode
 

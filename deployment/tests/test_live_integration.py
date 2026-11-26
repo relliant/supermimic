@@ -59,13 +59,15 @@ class LiveIntegrationTests(unittest.TestCase):
                         '--listen', '--headless', '--stream-mode', 'live', '--redis-port', str(port),
                         '--channel', 'supermimic:live-test',
                         '--metrics', str(temporary / 'metrics.json'), '--record', str(temporary / 'states.npz'),
-                    ], cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT)
+                    ], cwd=root, env=environment,
+                       stdout=log, stderr=subprocess.STDOUT, text=True)
                     publisher = LivePublisher(client, 'supermimic:live-test')
                     startup_deadline = time.monotonic() + 15
                     publisher.cancel_requested = lambda: time.monotonic() > startup_deadline
                     publisher.acquire()
                     status = publisher.wait_ready()
                     self.assertEqual(status['state'], 'waiting')
+                    self.assertTrue(status['input_ready'])
                     buffer = BufferedReference(status['goal_frames'], filter_tau=0, recenter=False)
                     first_monotonic, first_unix = time.monotonic(), time.time()
                     session = uuid.uuid4().hex
@@ -115,11 +117,20 @@ class LiveIntegrationTests(unittest.TestCase):
                     controller.send_signal(signal.SIGINT)
                     self.assertEqual(controller.wait(timeout=10), 0)
                     report = json.loads((temporary / 'metrics.json').read_text())
+                    segment = report['segments'][-1]
                     self.assertEqual(report['total_control_steps'], frozen_steps)
+                    self.assertEqual(segment['control_steps'], report['total_control_steps'])
+                    self.assertIsNone(segment['joint_position_rmse'])
+                    self.assertIsNone(segment['root_position_rmse'])
+                    self.assertIn('does not accumulate', segment['reference_error_unavailable'])
                     with np.load(temporary / 'states.npz', allow_pickle=False) as recording:
                         self.assertTrue(np.isfinite(recording['joint_position']).all())
                         self.assertEqual(len(recording['holding']), frozen_steps)
                         self.assertTrue(np.any(recording['holding']))
+                        self.assertAlmostEqual(
+                            segment['minimum_root_height'],
+                            float(recording['root_pose_wxyz'][:, 2].min()),
+                        )
                     print('LIVE_REPLAY_VALIDATED', json.dumps(status), flush=True)
             finally:
                 if publisher is not None:

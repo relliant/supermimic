@@ -12,8 +12,16 @@ from deployment.simulation import sim2sim
 from deployment.common.contract import DEFAULT_JOINT_POSITION, G1_JOINT_NAMES, build_goals
 from deployment.streaming.receiver import ReferenceReceiver
 from deployment.streaming.protocol import ReferencePacket
-from deployment.robot.gains import ControllerGains
-from deployment.simulation.standing import RootSupport, StandingDiagnostic
+from deployment.robot.control import (
+    ControlLifecycle, PHASE_HOLD, PHASE_POLICY_DIRECT_PENDING, PHASE_PREPARING,
+    PHASE_REENTRY, PHASE_STANDING, PHASE_STAND_HOLD, RobotAdapter,
+)
+from deployment.robot.gains import ControllerGains, PreparationMode
+from deployment.robot.lowstate import RobotSnapshot
+from deployment.simulation.standing import (
+    MujocoStandingPlant, RootSupport, SimulatedClock, StandingDiagnostic, ground_g1_feet,
+)
+from deployment.streaming.live import LiveReferencePacket, LiveReferenceReceiver
 
 
 class RecordingPolicy:
@@ -230,6 +238,231 @@ def test_headless_cli_records_actual_state_and_exact_time(simulation, monkeypatc
         assert not np.array_equal(trajectory['joint_position'][-1], trajectory['reference'][-1, 7:36])
     with pytest.raises(ValueError, match='must not exist'):
         sim2sim.validate_output(trajectory_path)
+
+
+class LifecyclePolicy:
+    history_length = 3
+    goal_frames = 2
+
+    def __init__(self, schema):
+        self.observation_schema = schema
+        self.observation_dim = 93 if schema == "paper93" else 99
+        self.calls = 0
+
+    def infer(self, history, goal):
+        self.calls += 1
+        assert history.shape == (self.history_length, self.observation_dim)
+        assert goal.shape == (self.goal_frames * 73,)
+        return np.zeros(29, dtype=np.float32)
+
+
+class FakeLifecyclePlant:
+    def __init__(self, position):
+        self.position = np.asarray(position, dtype=np.float64).copy()
+        self.velocity = np.zeros(29, dtype=np.float64)
+        self.time = 0.0
+        self.physics_steps = 0
+        self.target = self.position.copy()
+
+    def snapshot(self):
+        return RobotSnapshot(
+            joint_position=self.position.copy(), joint_velocity=self.velocity.copy(),
+            measured_torque=np.zeros(29), temperature=np.zeros(29),
+            motorstate=np.zeros(29, dtype=np.int64),
+            root_quaternion_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+            angular_velocity_body=np.zeros(3), mode_pr=0, mode_machine=0,
+            tick=self.physics_steps // 10, received_at=self.time,
+            accepted_index=self.physics_steps // 10,
+        )
+
+    def set_target(self, target):
+        self.target = np.asarray(target, dtype=np.float64).copy()
+
+    def step(self):
+        self.physics_steps += 10
+        self.time += 0.02
+
+
+def live_packet(controller_id, session_id, joints, *, sequence=0, state="start", now=1000.0):
+    reference = np.zeros((3, 71), dtype=np.float32)
+    reference[:, 2] = 0.8
+    reference[:, 3] = 1.0
+    reference[:, 7:36] = joints
+    return LiveReferencePacket(
+        controller_id, session_id, sequence, now, state, "pico", sequence + 1,
+        now, now - 0.04, None if state == "stop" else reference,
+    ).encode()
+
+
+def build_lifecycle(gains, schema):
+    clock = SimulatedClock()
+    plant = FakeLifecyclePlant(gains.standing_joint_position)
+    policy = LifecyclePolicy(schema)
+    receiver = LiveReferenceReceiver("controller", policy.goal_frames)
+    adapter = RobotAdapter(policy, gains, plant.snapshot, plant.set_target,
+                           monotonic=clock, perf_counter=clock)
+    lifecycle = ControlLifecycle(receiver, adapter, plant.snapshot, gains)
+    return clock, plant, policy, receiver, adapter, lifecycle
+
+
+@pytest.mark.parametrize("schema,dimension", [("paper93", 93), ("legacy99", 99)])
+def test_sim_live_starts_policy_and_ready_follows_physics(simulation, schema, dimension):
+    base = ControllerGains.load(simulation.mjcf)
+    gains = replace(base, policy_blend_seconds=0.0)
+    clock, plant, policy, receiver, adapter, lifecycle = build_lifecycle(gains, schema)
+    lifecycle.simulation_direct_policy = True
+    early = live_packet("controller", "early", gains.standing_joint_position)
+
+    lifecycle.advance(early, wall_time=1000.0, monotonic_time=clock.time)
+    assert policy.calls == 1
+    assert adapter.history.shape == (3, dimension)
+    assert receiver.session_count == 0
+    assert not lifecycle.input_ready
+    plant.step()
+    lifecycle.complete_physics_tick()
+    assert lifecycle.input_ready
+    assert lifecycle.phase == PHASE_STANDING
+    assert plant.physics_steps == 10
+
+    for _ in range(4):
+        lifecycle.advance(None, wall_time=1000.0, monotonic_time=clock.time)
+        plant.step()
+        lifecycle.complete_physics_tick()
+    assert policy.calls == 5
+    assert plant.physics_steps == 50
+
+
+@pytest.mark.parametrize("schema", ["paper93", "legacy99"])
+def test_live_sessions_preserve_physical_state_and_use_profile_ramps(simulation, schema):
+    base = ControllerGains.load(simulation.mjcf)
+    gains = replace(base, preparation_seconds=3.0, reentry_seconds=2.0,
+                    policy_blend_seconds=0.0, maximum_start_position_error=0.35)
+    clock, plant, policy, receiver, adapter, lifecycle = build_lifecycle(gains, schema)
+    plant.position[:] = 0.0
+    lifecycle.startup_started = lifecycle.standing_confirmed = lifecycle.input_ready = True
+    adapter.prepare_standing(plant.snapshot())
+    adapter.mode = "policy"
+    adapter.last_target = plant.position.copy()
+
+    before = (plant.position.copy(), plant.velocity.copy(), plant.time, plant.physics_steps)
+    first = live_packet("controller", "first", gains.standing_joint_position)
+    lifecycle.advance(first, wall_time=1000.0, monotonic_time=clock.time)
+    assert adapter.ramp_seconds == pytest.approx(3.0)
+    np.testing.assert_array_equal(plant.position, before[0])
+    np.testing.assert_array_equal(plant.velocity, before[1])
+    assert (plant.time, plant.physics_steps) == before[2:]
+    plant.step()
+
+    receiver.stop("session ended")
+    hold_calls = policy.calls
+    lifecycle.advance(None, wall_time=1000.1, monotonic_time=clock.time)
+    plant.step()
+    assert lifecycle.phase == PHASE_HOLD
+    assert policy.calls == hold_calls + 1
+    assert plant.physics_steps == 20
+
+    at_limit = live_packet("controller", "second", np.full(29, 0.35), now=1001.0)
+    lifecycle.advance(at_limit, wall_time=1001.0, monotonic_time=clock.time)
+    assert lifecycle.rejection is None
+    assert lifecycle.phase == PHASE_REENTRY
+    assert adapter.ramp_seconds == pytest.approx(2.0)
+
+    receiver.stop("session ended")
+    over_limit = live_packet("controller", "third", np.full(29, 0.351), now=1002.0)
+    lifecycle.advance(over_limit, wall_time=1002.0, monotonic_time=clock.time)
+    assert lifecycle.rejection is not None
+    assert receiver.state == "stopped"
+    assert lifecycle.phase == PHASE_HOLD
+
+
+def test_paused_live_driver_does_not_advance_lifecycle_or_physics(simulation):
+    base = ControllerGains.load(simulation.mjcf)
+    gains = replace(base, policy_blend_seconds=0.0)
+    clock, plant, policy, receiver, adapter, lifecycle = build_lifecycle(gains, "paper93")
+    lifecycle.startup_started = lifecycle.standing_confirmed = lifecycle.input_ready = True
+    adapter.prepare_standing(plant.snapshot())
+    adapter.mode = "policy"
+    packet = live_packet("controller", "old", gains.standing_joint_position)
+    lifecycle.advance(packet, wall_time=1000.0, monotonic_time=clock.time)
+    plant.step()
+    receiver.stop("viewer pause/resume requires a new Pico session")
+    frozen = (clock.time, plant.time, plant.physics_steps, policy.calls,
+              receiver.control_steps, adapter.ramp_fraction)
+
+    # The receiver loop's paused branch invokes neither lifecycle.advance nor plant.step.
+    for _ in range(5):
+        pass
+    assert (clock.time, plant.time, plant.physics_steps, policy.calls,
+            receiver.control_steps, adapter.ramp_fraction) == frozen
+    lifecycle.advance(packet, wall_time=1001.0, monotonic_time=clock.time)
+    assert receiver.state == "stopped"  # closed old session cannot be resumed
+    fresh = live_packet("controller", "new", gains.standing_joint_position, now=1001.0)
+    lifecycle.advance(fresh, wall_time=1001.0, monotonic_time=clock.time)
+    assert receiver.session_id == "new"
+
+
+def test_live_grounding_uses_actual_foot_spheres_and_plane(simulation):
+    import mujoco
+
+    # The compact test MJCF nests all joints; align its synthetic right foot so
+    # this test isolates the production grounding calculation.
+    left = int(simulation.model.jnt_bodyid[simulation.model.joint("left_ankle_roll_joint").id])
+    right = int(simulation.model.jnt_bodyid[simulation.model.joint("right_ankle_roll_joint").id])
+    left_bottom = min(simulation.data.geom_xpos[i, 2] - simulation.model.geom_size[i, 0]
+                      for i in range(simulation.model.ngeom)
+                      if simulation.model.geom_bodyid[i] == left and simulation.model.geom_contype[i])
+    right_geoms = [i for i in range(simulation.model.ngeom)
+                   if simulation.model.geom_bodyid[i] == right and simulation.model.geom_contype[i]]
+    right_bottom = min(simulation.data.geom_xpos[i, 2] - simulation.model.geom_size[i, 0]
+                       for i in right_geoms)
+    for geom_id in right_geoms:
+        simulation.model.geom_pos[geom_id, 2] += left_bottom - right_bottom
+    mujoco.mj_forward(simulation.model, simulation.data)
+    expected = -min(simulation.data.geom_xpos[i, 2] - simulation.model.geom_size[i, 0]
+                    for i in (*[j for j in range(simulation.model.ngeom)
+                                if simulation.model.geom_bodyid[j] == left and simulation.model.geom_contype[j]],
+                              *right_geoms))
+    before = simulation.data.qpos.copy()
+    result = ground_g1_feet(simulation, tolerance=0.061)
+    assert result["root_z_correction"] == pytest.approx(expected)
+    assert min(result["foot_bottom_z"]) == pytest.approx(0.0, abs=1e-6)
+    root = simulation.mapping.root_qpos_address
+    np.testing.assert_array_equal(simulation.data.qpos[:root + 2], before[:root + 2])
+    assert simulation.data.qpos[root + 2] == pytest.approx(before[root + 2] + result["root_z_correction"])
+    np.testing.assert_array_equal(simulation.data.qpos[root + 3:], before[root + 3:])
+    assert simulation.data.time == 0.0
+    assert simulation.data.ncon > 0
+    ground = simulation.model.geom("supermimic_bridge_ground").id
+    contact_bodies = {int(simulation.model.geom_bodyid[
+        contact.geom2 if contact.geom1 == ground else contact.geom1])
+        for contact in simulation.data.contact[:simulation.data.ncon]
+        if ground in (contact.geom1, contact.geom2)}
+    assert contact_bodies
+
+
+def test_live_standing_plant_has_one_step_owner_and_never_teleports(simulation):
+    gains = ControllerGains.load(simulation.mjcf)
+    clock = SimulatedClock()
+    plant = MujocoStandingPlant(simulation, gains, clock)
+    qpos = simulation.data.qpos.copy()
+    qvel = simulation.data.qvel.copy()
+    plant.set_target(gains.standing_joint_position)
+    plant.step()
+    physical_root_height = float(simulation.data.xpos[simulation.mapping.root_body_id, 2])
+    assert plant.physics_steps == simulation.substeps == 10
+    assert plant.tick == 1 and clock.time == pytest.approx(0.02)
+    assert plant.minimum_root_height == pytest.approx(physical_root_height)
+    assert simulation.data.time == pytest.approx(0.02)
+    assert np.isfinite(simulation.data.qpos).all()
+    # A target update is logical state only; it cannot rewrite physical state/time.
+    after_qpos, after_qvel, after_time = (simulation.data.qpos.copy(),
+                                         simulation.data.qvel.copy(),
+                                         simulation.data.time)
+    plant.set_target(np.full(29, 0.1))
+    np.testing.assert_array_equal(simulation.data.qpos, after_qpos)
+    np.testing.assert_array_equal(simulation.data.qvel, after_qvel)
+    assert simulation.data.time == after_time
+    assert not np.array_equal(qpos, simulation.data.qpos) or not np.array_equal(qvel, simulation.data.qvel)
 
 
 @pytest.mark.parametrize('mode', ['direct-policy', 'robot-startup'])

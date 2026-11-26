@@ -78,7 +78,7 @@ redis-cli -h 127.0.0.1 -p 6379 ping
   --redis-host 127.0.0.1 --redis-port 6379
 ```
 
-等待 viewer 显示 `WAITING`。在 **Linux PC，终端 B**：
+live 仿真启动时会根据 G1 双脚碰撞球与地面平面一次性修正 root 高度，随后立即运行静止站立参考策略。首条有限策略输出完成物理 tick 后才发布 `STANDING/input_ready=true`；无需也不应输入真机的 `s` 确认。看到该状态后，再启动 **Linux PC，终端 B**：
 
 ```bash
 cd /home/sia_luo/Project/supermimic
@@ -90,7 +90,7 @@ read -r -p '请输入实际身高（米）：' HUMAN_HEIGHT
   --redis-host 127.0.0.1 --redis-port 6379 --run
 ```
 
-右手 **A** 开始/暂停并重建参考缓冲，左手 **X** 退出 producer；viewer 的 Space 暂停，R 停止当前会话，G/F 切换 ghost/跟随相机。
+右手 **A** 只有在 `input_ready=true` 后才开始新会话；首次会话用 profile 的 3 秒 ramp，后续重入用 2 秒 ramp。新会话只重置参考/history/action 等控制状态，不再把 MuJoCo qpos/qvel/time 瞬移到 Pico 首帧。左手 **X** 退出 producer。viewer Space 会同时暂停物理和仿真生命周期时钟、关闭当前会话；恢复后不追赶积压步骤，必须重新按 A。R 停止当前会话，G/F 切换 ghost/跟随相机。A 不是急停；参考不足或停止后的 HOLD 仍使用反馈推理并推进物理。
 
 `--ignore-sdk-timestamps` 只可作为**可选仿真调试**：它会跳过 SDK 采集时间戳检查，使冻结的缓存姿态可能看起来像新样本。默认不要加；真机输入禁止推荐或使用该参数。详细语义见 [Pico/GMR 文档](docs/PICO.md)。
 

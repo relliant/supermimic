@@ -145,7 +145,7 @@ class LivePublisher:
             if self.cancel_requested is not None and self.cancel_requested():
                 raise RuntimeError("Waiting for controller cancelled by operator")
             status = self.read_status()
-            if status is not None and status.get("input_ready", True):
+            if status is not None and status.get("input_ready") is True:
                 self.controller_id = status["controller_id"]
                 return status
             time.sleep(0.02)

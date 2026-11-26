@@ -23,3 +23,5 @@ swanlog/
 results/analysis/
 # third-party paper
 *.pdf
+/.env
+/tests/

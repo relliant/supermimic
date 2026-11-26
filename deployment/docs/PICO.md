@@ -40,7 +40,11 @@ Terminal 2: use the interpreter/environment with the working SDK and GMR:
 ```
 
 `1.6` is a placeholder in metres: replace it with the operator's actual height.
-Wait for `WAITING`, then press right **A** to arm; A again pauses/stops, and left
+Live simulation grounds the G1 once from its real foot collision spheres and
+plane, then immediately runs the standing-reference policy. It publishes
+`STANDING/input_ready=true` only after a finite policy output and completed physics
+tick; there is no simulation `s` confirmation. Wait for readiness, then press
+right **A** to arm; A again pauses/stops, and left
 **X** exits the producer. The operator confirmed this timestamp-bypass runtime
 path after installing the SDK; it is **not** full live-tracking qualification.
 The optional debug flag disables SDK acquisition-freshness verification:
@@ -125,9 +129,12 @@ on an occupied port or clear databases used by other projects.
   --stream-mode live --channel supermimic:pico
 ```
 
-The model needs no motion file. After a discarded simulation-only warm-up and
-full reset, it advertises `WAITING`. The warm-up initializes lazy inference and
-physics work before control timing is monitored; it is not a received command.
+The model needs no motion file. A discarded inference-only warm-up initializes
+lazy policy work without advancing formal physics or lifecycle time. The physical
+state is initialized and grounded once at startup, then the simulation-only direct
+strategy immediately runs the standing policy and advertises `STANDING`; no Pico
+session resets qpos, qvel, or MuJoCo time. Real robot startup still retains its
+preparation and local `s` confirmation.
 
 An already running controller from an older command must be closed/restarted
 with `--stream-mode live`. The default `csv` mode remains ACK-clocked file
@@ -151,14 +158,20 @@ XRoboToolkit, not an exposed Redis server.
 - Right controller **A rising edge**: arm and fill a **new** sample buffer.
 - Right **A** again: stop/pause the session, clear buffer, freeze simulation.
 - Left controller **X**: stop and exit the producer; takes precedence over A.
-- Viewer **Space** pauses/disarms live input. Unpause, then press A again to
-  rearm from fresh samples. Viewer **R** stops the session. G/F toggle ghost/follow.
+- Viewer **Space** pauses physics and the simulation lifecycle clock and disarms
+  live input. Unpause does not catch up missed ticks; press A again to rearm from
+  fresh samples. Viewer **R** stops the session. G/F toggle ghost/follow.
+- The first accepted Pico session ramps for `preparation_seconds` (currently 3 s);
+  later sessions ramp for `reentry_seconds` (currently 2 s). Later starts are
+  rejected only when a joint error is strictly greater than 0.35 rad; equality is
+  accepted. The prior reference remains active on rejection.
 
 After stop, time regression, tracking loss or receiver failure, no automatic
 rearming occurs. Release/repress A once valid body tracking is restored.
-Restarting a session explicitly resets the **simulated** robot to the buffered
-reference initial state and clears policy history; subsequent target updates
-never teleport physics. This is not a real-robot startup strategy.
+Restarting a live session clears policy history/previous action and updates the
+reference, but never teleports the simulated body or rewrites qpos, qvel, or time.
+This mirrors the real controller's session lifecycle; it does not make MuJoCo a
+hardware safety mechanism.
 
 ## 4. Coordinate, retargeting and timing conventions
 

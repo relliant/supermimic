@@ -54,6 +54,7 @@ def test_codec_separates_all_clocks_and_preserves_v1_boundary():
 def test_producer_waits_for_standing_readiness_not_just_heartbeat(monkeypatch):
     publisher = LivePublisher(None, "test")
     statuses = iter([
+        {"controller_id": "controller"},  # Legacy/missing readiness fails closed.
         {"controller_id": "controller", "input_ready": False},
         {"controller_id": "controller", "input_ready": True},
     ])

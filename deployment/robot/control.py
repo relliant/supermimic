@@ -287,6 +287,15 @@ class RobotAdapter:
         else:
             self.begin_policy_ramp(self.last_target, self.gains.policy_blend_seconds)
 
+    def start_simulation_standing_policy(self, snapshot) -> None:
+        """Initialize the standing reference and enter policy mode without robot preparation."""
+        self.prepare_standing(snapshot)
+        self.history = None
+        self.previous_action[:] = 0.0
+        self.mode = "policy"
+        self.policy_blend_elapsed = 0.0
+        self._last_successful_policy_tick = None
+
     @property
     def ramp_fraction(self) -> float:
         if self.mode not in ("pose_ramp", "measured_pose_ramp", "policy_ramp"):
@@ -527,6 +536,153 @@ class SessionRejection:
         return {"session_id": self.session_id, "joints": self.joints, "limit": self.limit}
 
 
+class ControlLifecycle:
+    """Transport-neutral startup/session coordinator shared by robot and simulation.
+
+    The caller owns transport, pacing and physical stepping.  This object only
+    chooses targets through ``RobotAdapter`` and advances the reference cursor.
+    Its monotonic clock must be the control-domain clock (measured wall time on
+    hardware, explicitly advanced simulation time in MuJoCo).
+    """
+
+    def __init__(self, receiver: LiveReferenceReceiver, adapter: RobotAdapter,
+                 snapshot_supplier, gains, *, simulation_direct_policy: bool = False) -> None:
+        self.receiver = receiver
+        self.adapter = adapter
+        self.snapshot_supplier = snapshot_supplier
+        self.gains = gains
+        self.simulation_direct_policy = simulation_direct_policy
+        self.phase = PHASE_WAITING
+        self.rejection: SessionRejection | None = None
+        self.sessions_seen = 0
+        self.stop_requested = False
+        self.startup_started = False
+        self.input_ready = False
+        self.standing_confirmed = False
+        self._policy_tick_pending_physics = False
+
+    def confirm_standing(self) -> bool:
+        if (self.stop_requested or self.phase != PHASE_STAND_HOLD
+                or self.standing_confirmed):
+            return False
+        self.adapter.begin_standing_policy()
+        self.standing_confirmed = True
+        self.phase = (PHASE_POLICY_BLEND if self.adapter.mode == "policy_ramp"
+                      else PHASE_POLICY_DIRECT_PENDING)
+        return True
+
+    def on_new_session(self, previous_window=None, previous_name="standing") -> None:
+        self.sessions_seen = self.receiver.session_count
+        window = self.adapter.window
+        snapshot = self.snapshot_supplier()
+        if window is None or snapshot is None:
+            return
+        error = np.abs(self.adapter.reference_joint_position() - snapshot.joint_position)
+        exceeded = np.flatnonzero(error > self.gains.maximum_start_position_error)
+        if self.sessions_seen > 1 and exceeded.size:
+            self.rejection = SessionRejection(
+                session_id=str(self.receiver.session_id),
+                joints={f"{int(index)}": float(error[index]) for index in exceeded},
+                limit=float(self.gains.maximum_start_position_error),
+            )
+            self.receiver.stop("reentry start pose differs from measured pose")
+            if previous_window is not None:
+                self.adapter.accept_reference(previous_window, previous_name, reset=True)
+                self.adapter.mode = "policy"
+            else:
+                self.adapter.hold_pose(snapshot.joint_position)
+            return
+        self.rejection = None
+        seconds = (self.gains.preparation_seconds if self.sessions_seen <= 1
+                   else self.gains.reentry_seconds)
+        origin = (snapshot.joint_position if self.adapter.last_target is None
+                  else self.adapter.last_target)
+        self.adapter.begin_policy_ramp(origin, seconds)
+
+    def derive_phase(self) -> str:
+        if self.stop_requested:
+            return PHASE_STOPPED
+        if not self.input_ready:
+            if self.adapter.mode in ("pose_ramp", "measured_pose_ramp") or not self.startup_started:
+                return PHASE_PREPARING
+            if not self.standing_confirmed:
+                return PHASE_STAND_HOLD
+            return (PHASE_POLICY_BLEND if self.adapter.mode == "policy_ramp"
+                    else PHASE_POLICY_DIRECT_PENDING)
+        if self.rejection is not None:
+            return PHASE_HOLD
+        if self.sessions_seen == 0:
+            return PHASE_STANDING
+        if self.receiver.state not in ("playing", "buffering", "holding"):
+            return PHASE_HOLD
+        if self.adapter.mode == "policy_ramp":
+            return PHASE_PREPARING if self.sessions_seen <= 1 else PHASE_REENTRY
+        if self.adapter.mode == "policy":
+            return PHASE_TRACKING
+        return PHASE_WAITING
+
+    def advance(self, payload: bytes | None, *, wall_time: float,
+                monotonic_time: float, update_phase: bool = True) -> bool:
+        """Advance control once; return whether a reference tick was consumed.
+
+        ``TeleopController`` derives the phase after collecting timing so its
+        existing same-cycle recording order remains unchanged. Standalone users
+        such as sim live use the default immediate phase update.
+        """
+        if not self.startup_started:
+            snapshot = self.snapshot_supplier()
+            if snapshot is None:
+                raise RuntimeError("Standing preparation requires measured state")
+            if self.simulation_direct_policy:
+                self.adapter.start_simulation_standing_policy(snapshot)
+                self.standing_confirmed = True
+            else:
+                self.adapter.prepare_standing(snapshot)
+            self.startup_started = True
+        consumed = False
+        if not self.input_ready:
+            steps_before = self.adapter.steps
+            advanced = self.adapter.advance()
+            policy_tick = (advanced and self.standing_confirmed and self.adapter.mode == "policy"
+                           and self.adapter.steps > steps_before)
+            if self.simulation_direct_policy:
+                self._policy_tick_pending_physics = policy_tick
+            else:
+                self.input_ready = policy_tick
+        else:
+            previous_window = self.adapter.window
+            previous_name = self.adapter.name
+            self.receiver.ingest(payload, self.adapter, wall_time=wall_time)
+            if self.receiver.session_count != self.sessions_seen:
+                self.on_new_session(previous_window, previous_name)
+            if self.receiver.state in ("playing", "holding", "buffering"):
+                consumed = self.receiver.tick(
+                    self.adapter, wall_time=wall_time, monotonic_time=monotonic_time)
+            elif self.adapter.window is not None:
+                self.adapter.advance()
+        if update_phase:
+            self.phase = self.derive_phase()
+        return consumed
+
+    def complete_physics_tick(self) -> None:
+        """Admit input only after the first finite policy target reached physics."""
+        if self._policy_tick_pending_physics:
+            self.input_ready = True
+            self._policy_tick_pending_physics = False
+            self.phase = self.derive_phase()
+
+    def status(self) -> dict:
+        return {
+            "phase": self.phase,
+            "input_ready": self.input_ready,
+            "operator_confirmed": self.standing_confirmed,
+            "awaiting_confirmation": self.phase == PHASE_STAND_HOLD,
+            "rejected_reentry": (None if self.rejection is None
+                                  else self.rejection.describe()),
+            "adapter": self.adapter.describe(),
+        }
+
+
 class TeleopController:
     """Owns the 50 Hz loop, the optional 500 Hz writer and the operator interface."""
 
@@ -563,10 +719,7 @@ class TeleopController:
         # from the receiver that publishes that status.
         self.controller_id = receiver.controller_id
         self.controller_lock = channel + ":controller"
-        self.phase = PHASE_WAITING
-        self.rejection: SessionRejection | None = None
-        self.sessions_seen = 0
-        self.stop_requested = False
+        self.lifecycle = ControlLifecycle(receiver, adapter, monitor.snapshot, gains)
         self.stop_reason = ""
         self.started_at = monotonic()
         self.last_status_write = 0.0
@@ -577,11 +730,64 @@ class TeleopController:
         self.ownership: dict = {}
         self._last_summary = 0.0
         self._last_phase = None
-        self.startup_started = False
-        self.input_ready = False
-        self.standing_confirmed = False
         self._shutdown_complete = False
         self._lock_acquired = False
+
+    @property
+    def phase(self):
+        return self.lifecycle.phase
+
+    @phase.setter
+    def phase(self, value):
+        self.lifecycle.phase = value
+
+    @property
+    def rejection(self):
+        return self.lifecycle.rejection
+
+    @rejection.setter
+    def rejection(self, value):
+        self.lifecycle.rejection = value
+
+    @property
+    def sessions_seen(self):
+        return self.lifecycle.sessions_seen
+
+    @sessions_seen.setter
+    def sessions_seen(self, value):
+        self.lifecycle.sessions_seen = value
+
+    @property
+    def stop_requested(self):
+        return self.lifecycle.stop_requested
+
+    @stop_requested.setter
+    def stop_requested(self, value):
+        self.lifecycle.stop_requested = value
+
+    @property
+    def startup_started(self):
+        return self.lifecycle.startup_started
+
+    @startup_started.setter
+    def startup_started(self, value):
+        self.lifecycle.startup_started = value
+
+    @property
+    def input_ready(self):
+        return self.lifecycle.input_ready
+
+    @input_ready.setter
+    def input_ready(self, value):
+        self.lifecycle.input_ready = value
+
+    @property
+    def standing_confirmed(self):
+        return self.lifecycle.standing_confirmed
+
+    @standing_confirmed.setter
+    def standing_confirmed(self, value):
+        self.lifecycle.standing_confirmed = value
 
     # -- operator ----------------------------------------------------------
     def request_stop(self, reason: str) -> None:
@@ -591,80 +797,32 @@ class TeleopController:
 
     def confirm_standing(self) -> bool:
         """A fresh local operator command, never Pico A or elapsed time."""
-        if (self.stop_requested or self.phase != PHASE_STAND_HOLD
-                or self.standing_confirmed):
+        if not self.lifecycle.confirm_standing():
             print("Standing confirmation ignored: wait for STAND_HOLD and issue s again",
                   flush=True)
             return False
-        self.adapter.begin_standing_policy()
-        self.standing_confirmed = True
-        self.phase = (PHASE_POLICY_BLEND if self.adapter.mode == "policy_ramp"
-                      else PHASE_POLICY_DIRECT_PENDING)
         handover = ("blending from fixed standing target" if self.adapter.mode == "policy_ramp"
                     else "waiting for the first valid direct policy target")
         print(f"{self.phase}: operator confirmed support; {handover}", flush=True)
         return True
 
-    # -- sessions ----------------------------------------------------------
+    # Compatibility delegates retained for existing callers and tests.
     def on_new_session(self, previous_window=None, previous_name="standing") -> None:
-        self.sessions_seen = self.receiver.session_count
-        window = self.adapter.window
-        snapshot = self.monitor.snapshot()
-        if window is None or snapshot is None:
-            return
-        error = np.abs(self.adapter.reference_joint_position() - snapshot.joint_position)
-        exceeded = np.flatnonzero(error > self.gains.maximum_start_position_error)
-        if self.sessions_seen > 1 and exceeded.size:
-            self.rejection = SessionRejection(
-                session_id=str(self.receiver.session_id),
-                joints={f"{int(index)}": float(error[index]) for index in exceeded},
-                limit=float(self.gains.maximum_start_position_error),
-            )
-            self.receiver.stop("reentry start pose differs from measured pose")
-            if previous_window is not None:
-                self.adapter.accept_reference(previous_window, previous_name, reset=True)
-                self.adapter.mode = "policy"
-            else:
-                self.adapter.hold_pose(snapshot.joint_position)
-            print(
-                "Reentry refused: reference start pose differs from the measured pose at "
-                f"joints {sorted(int(index) for index in exceeded)} "
-                f"(limit {self.gains.maximum_start_position_error:.2f} rad); keeping previous reference",
-                flush=True,
-            )
-            return
-        self.rejection = None
-        seconds = (self.gains.preparation_seconds if self.sessions_seen <= 1
-                   else self.gains.reentry_seconds)
-        origin = (snapshot.joint_position if self.adapter.last_target is None
-                  else self.adapter.last_target)
-        self.adapter.begin_policy_ramp(origin, seconds)
-        label = "PREPARING" if self.sessions_seen <= 1 else "REENTRY"
-        print(f"{label}: ramping to the reference start pose over {seconds:.2f} s", flush=True)
+        before = self.lifecycle.rejection
+        self.lifecycle.on_new_session(previous_window, previous_name)
+        if self.lifecycle.rejection is not None and self.lifecycle.rejection is not before:
+            joints = sorted(int(index) for index in self.lifecycle.rejection.joints)
+            print("Reentry refused: reference start pose differs from the measured pose at "
+                  f"joints {joints} (limit {self.gains.maximum_start_position_error:.2f} rad); "
+                  "keeping previous reference", flush=True)
+        elif self.lifecycle.rejection is None:
+            seconds = (self.gains.preparation_seconds if self.sessions_seen <= 1
+                       else self.gains.reentry_seconds)
+            label = "PREPARING" if self.sessions_seen <= 1 else "REENTRY"
+            print(f"{label}: ramping to the reference start pose over {seconds:.2f} s", flush=True)
 
     def derive_phase(self) -> str:
-        if self.stop_requested:
-            return PHASE_STOPPED
-        if not self.input_ready:
-            if self.adapter.mode in ("pose_ramp", "measured_pose_ramp") or not self.startup_started:
-                return PHASE_PREPARING
-            if not self.standing_confirmed:
-                return PHASE_STAND_HOLD
-            return (PHASE_POLICY_BLEND if self.adapter.mode == "policy_ramp"
-                    else PHASE_POLICY_DIRECT_PENDING)
-        if self.rejection is not None:
-            return PHASE_HOLD
-        if self.sessions_seen == 0:
-            return PHASE_STANDING
-        # Without an advancing reference there is nothing to ramp toward or track,
-        # so the honest label is HOLD even mid-ramp.
-        if self.receiver.state not in ("playing", "buffering", "holding"):
-            return PHASE_HOLD
-        if self.adapter.mode == "policy_ramp":
-            return PHASE_PREPARING if self.sessions_seen <= 1 else PHASE_REENTRY
-        if self.adapter.mode == "policy":
-            return PHASE_TRACKING
-        return PHASE_WAITING
+        return self.lifecycle.derive_phase()
 
     # -- loop --------------------------------------------------------------
     def step(self) -> None:
@@ -676,29 +834,10 @@ class TeleopController:
         now = self._monotonic()
         wall = self._wall_clock()
         policy_steps_before = self.adapter.steps
-        if not self.startup_started:
-            snapshot = self.monitor.snapshot()
-            if snapshot is None:
-                raise RuntimeError("Standing preparation requires measured state")
-            self.adapter.prepare_standing(snapshot)
-            self.startup_started = True
-        if not self.input_ready:
-            self.adapter.advance()
-            self.input_ready = (self.standing_confirmed and self.adapter.mode == "policy"
-                                and self.adapter.steps > 0)
-        else:
-            previous_window = self.adapter.window
-            previous_name = self.adapter.name
-            self.receiver.ingest(self._read_payload(), self.adapter, wall_time=wall)
-            if self.receiver.session_count != self.sessions_seen:
-                self.on_new_session(previous_window, previous_name)
-            if self.receiver.state in ("playing", "holding", "buffering"):
-                if self.receiver.tick(self.adapter, wall_time=wall, monotonic_time=now):
-                    self.control_times.append(now)
-                    del self.control_times[:-200]
-            elif self.adapter.window is not None:
-                # Standing/HOLD continue feedback inference without Pico traffic.
-                self.adapter.advance()
+        if self.lifecycle.advance(self._read_payload(), wall_time=wall,
+                                  monotonic_time=now, update_phase=False):
+            self.control_times.append(now)
+            del self.control_times[:-200]
         if self.adapter.steps > policy_steps_before:
             self.policy_times.append(self._monotonic())
         self.phase = self.derive_phase()
@@ -892,13 +1031,13 @@ class TeleopController:
             print(f"{self.phase} {self.receiver.state} {summarize(diagnostics)}", flush=True)
 
     def _capture_record_sample(self, sample: dict) -> None:
-        self._pending_record_samples.append(sample)
+        phase_index = PHASE_ORDER.index(self.phase) if self.phase in PHASE_ORDER else -1
+        self._pending_record_samples.append((sample, phase_index))
 
     def _flush_record_samples(self) -> None:
         if self.recorder is None:
             return
-        phase_index = PHASE_ORDER.index(self.phase) if self.phase in PHASE_ORDER else -1
-        for sample in self._pending_record_samples:
+        for sample, phase_index in self._pending_record_samples:
             enriched = dict(sample)
             enriched["time"] = max(0.0, self._monotonic() - self.started_at)
             enriched["phase"] = phase_index

@@ -11,7 +11,7 @@ from deployment.common.contract import ACTION_DIM
 from deployment.robot.control import (
     PHASE_HOLD, PHASE_PREPARING, PHASE_REENTRY, PHASE_TRACKING, PHASE_WAITING, PHASE_STANDING,
     PHASE_STAND_HOLD, PHASE_POLICY_BLEND, PHASE_POLICY_DIRECT_PENDING,
-    smooth_fraction, OperatorStopWatcher,
+    smooth_fraction, OperatorStopWatcher, ControlLifecycle,
     RobotAdapter, RunRecorder, TeleopController, build_publish_target, take_ownership,
     warmup_standing_policy,
 )
@@ -303,6 +303,18 @@ def test_quintic_blend_has_flat_velocity_and_acceleration_at_endpoints():
         acceleration = (smooth_fraction(center + step_size) - 2 * smooth_fraction(center)
                         + smooth_fraction(center - step_size)) / step_size**2
         assert abs(velocity) < 1e-6 and abs(acceleration) < 0.002
+
+
+def test_shared_lifecycle_is_the_controller_state_source(gains):
+    built = Harness(gains, skip_startup=False)
+    assert isinstance(built.controller.lifecycle, ControlLifecycle)
+    assert built.controller.phase == built.controller.lifecycle.phase
+    built.advance(None)
+    built.advance(None, dt=gains.preparation_seconds + 0.01)
+    assert built.controller.phase == PHASE_STAND_HOLD
+    assert built.controller.confirm_standing()
+    built.advance(None)
+    assert built.controller.input_ready == built.controller.lifecycle.input_ready
 
 
 def test_terminal_standing_confirmation_is_an_explicit_separate_command(monkeypatch):

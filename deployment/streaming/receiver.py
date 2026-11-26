@@ -9,12 +9,16 @@ from __future__ import annotations
 from contextlib import ExitStack
 from collections import deque
 import json
+import math
 import os
 import queue
 import time
 import uuid
 
 from deployment.common.contract import CONTROL_DT
+from deployment.robot.control import ControlLifecycle, RobotAdapter, warmup_standing_policy
+from deployment.robot.gains import ControllerGains
+from deployment.simulation.standing import MujocoStandingPlant, SimulatedClock, ground_g1_feet
 from deployment.streaming.protocol import ExpiredReferenceError, connect_redis, decode, packet_key, status_key
 from deployment.streaming.live import LiveReferenceReceiver
 
@@ -111,12 +115,23 @@ def run_stream_simulation(simulation, arguments) -> None:
     receiver = (LiveReferenceReceiver(controller_id, simulation.policy.goal_frames)
                 if live else ReferenceReceiver(controller_id, simulation.policy.goal_frames,
                                                 arguments.reference_timeout))
+    lifecycle = plant = sim_clock = None
     if live:
-        # Initialize lazy ORT/torch/MuJoCo work before advertising a real-time
-        # receiver. This discarded simulation-only warm-up is fully reset and
-        # is not a received control tick or an executed robot command.
-        simulation.advance()
-        simulation.reset()
+        gains = ControllerGains.load(simulation.mjcf, arguments.gains_profile,
+                                     policy_path=simulation.policy.path)
+        grounding = ground_g1_feet(simulation)
+        sim_clock = SimulatedClock()
+        plant = MujocoStandingPlant(simulation, gains, sim_clock)
+        # Warm lazy inference only; physical state and lifecycle time stay fixed
+        # until direct standing-policy control begins.
+        warmup_standing_policy(simulation.policy, gains, plant.snapshot())
+        adapter = RobotAdapter(
+            simulation.policy, gains, plant.snapshot, plant.set_target,
+            monotonic=sim_clock, perf_counter=time.perf_counter,
+        )
+        lifecycle = ControlLifecycle(
+            receiver, adapter, plant.snapshot, gains, simulation_direct_policy=True,
+        )
     recording = TrajectoryRecorder(simulation.policy) if arguments.record else None
     client = connect_redis(arguments.redis_host, arguments.redis_port, arguments.redis_db)
     controller_lock = arguments.channel + ":controller"
@@ -188,8 +203,14 @@ def run_stream_simulation(simulation, arguments) -> None:
                     advanced = False
                     if not paused:
                         if live:
-                            receiver.ingest(client.get(packet_key(arguments.channel)), simulation, wall_time=time.time())
-                            advanced = receiver.tick(simulation, wall_time=time.time(), monotonic_time=now)
+                            advanced = lifecycle.advance(
+                                client.get(packet_key(arguments.channel)),
+                                wall_time=time.time(), monotonic_time=sim_clock.time,
+                            )
+                            # Control chooses exactly one target; the plant owns all
+                            # ten 2 ms substeps and advances simulation time once.
+                            plant.step()
+                            lifecycle.complete_physics_tick()
                         else:
                             advanced = receiver.accept(client.get(packet_key(arguments.channel)), simulation,
                                                        wall_time=time.time(), monotonic_time=now)
@@ -198,8 +219,18 @@ def run_stream_simulation(simulation, arguments) -> None:
                             reports.append(previous_report)
                         segment += 1
                         control_times.clear()
-                    if advanced:
+                    completed_tick = advanced or (live and not paused)
+                    if completed_tick:
                         control_times.append(now)
+                        if live:
+                            simulation.target = plant.target.copy()
+                            simulation.previous_action = lifecycle.adapter.previous_action.copy()
+                            if lifecycle.adapter.window is not None:
+                                # Presentation/recording follows the controller's
+                                # current window without invoking simulation reset.
+                                simulation.clip.reference = lifecycle.adapter.window.copy()
+                                simulation.clip.stream_name = lifecycle.adapter.name
+                                simulation.frame = 0
                         simulation.update_ghost(anchor_xy=not arguments.global_reference)
                         if video and total_steps % (50 // arguments.fps) == 0:
                             video.capture(simulation, show_ghost)
@@ -222,6 +253,14 @@ def run_stream_simulation(simulation, arguments) -> None:
                                  if len(control_times) > 1 else 0.0)
                     status.update(control_frequency_hz=frequency,
                                   max_tick_seconds=max_tick_seconds)
+                    if live:
+                        status.update(lifecycle.status())
+                        status["startup"] = {
+                            "phase": lifecycle.phase,
+                            "policy_ready": lifecycle.input_ready,
+                            "criterion": "first finite standing-policy target after one physics tick",
+                            "grounding": grounding,
+                        }
                     client.set(status_key(arguments.channel), json.dumps(status), ex=2)
                     if receiver.state != last_state:
                         print(f"Stream {receiver.state}: {receiver.reason or simulation.clip.name}", flush=True)
@@ -270,7 +309,22 @@ def run_stream_simulation(simulation, arguments) -> None:
                               horizon_mode="buffered" if live else receiver.horizon_mode, stream_state=receiver.state,
                               stream_mode=arguments.stream_mode, max_tick_seconds=max_tick_seconds)
                 if live:
+                    report.update(
+                        phase=lifecycle.phase, input_ready=lifecycle.input_ready,
+                        control_steps=plant.tick,
+                        physics_steps=plant.physics_steps,
+                        torque_saturations=plant.torque_saturations,
+                        simulation_seconds=sim_clock.time,
+                        minimum_root_height=(None if math.isinf(plant.minimum_root_height)
+                                             else plant.minimum_root_height),
+                        joint_position_rmse=None,
+                        root_position_rmse=None,
+                        reference_error_unavailable=(
+                            "live plant does not accumulate physical-to-reference error"
+                        ),
+                    )
                     report["live_status"] = receiver.status(paused=paused)
+                    report["live_status"].update(lifecycle.status())
                 reports.append(report)
                 if recording:
                     recording.save(arguments.record)

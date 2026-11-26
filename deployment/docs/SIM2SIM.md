@@ -97,12 +97,14 @@ hosts only; future Pico network reception belongs in a separate local adapter.
   --policy checkpoints/1026_baseline_lafan/ckpt_020000.onnx
 ```
 
-The window initially displays a frozen neutral robot and `WAITING`. It does not
-continuously step physics or infer actions without a valid reference. Live mode
-performs one discarded warm-up step and resets before waiting; that is not a
-standing rollout. **A stationary robot in `WAITING` is not evidence that the
-policy can balance or stand in place.** `--listen` is an optional explicit
-spelling of this default mode.
+CSV mode initially displays a frozen neutral robot and `WAITING`. Live mode is
+different: it lowers the free root once until the actual G1 foot collision spheres
+touch the plane, then immediately runs the standing-reference policy at 50 Hz.
+`input_ready=true` follows the first finite policy output and completed physics
+tick; simulation has no `s` confirmation or fixed-PD preparation. Warm-up is
+discarded inference only and neither steps nor resets formal physics. **A startup
+phase transition is not evidence that the policy can balance or stand in place.**
+`--listen` is an optional explicit spelling of this default mode.
 
 **Terminal 2: send a motion, after the model is ready:**
 
@@ -152,6 +154,10 @@ time across sessions; otherwise the process stays alive until closed.
 See [REFERENCE_STREAM.md](REFERENCE_STREAM.md) for the file packet contract.
 For the independent buffered Pico/GMR producer and live control clock, use
 [PICO.md](PICO.md). Pico requires `--stream-mode live`; CSV defaults remain unchanged.
+Live sessions never reset physical state: first entry ramps for the profile's 3 s,
+subsequent entry for 2 s, and rejected reentry/HOLD keeps feedback and physics
+running. Space pauses physics and simulation time and closes the session; resume
+requires a fresh A and never runs a catch-up burst.
 
 ## 2b. Optional direct-file mode
 

@@ -23,6 +23,116 @@ class SimulatedClock:
     def __call__(self) -> float:
         return self.time
 
+    def advance(self) -> None:
+        self.time += CONTROL_DT
+
+
+def ground_g1_feet(simulation, *, tolerance: float = 1e-6) -> dict:
+    """Lower the free root once so both G1 foot collision spheres touch the plane."""
+    import mujoco
+
+    model, data, mapping = simulation.model, simulation.data, simulation.mapping
+    ground_id = model.geom("supermimic_bridge_ground").id
+    ground_z = float(data.geom_xpos[ground_id, 2])
+    foot_joints = ("left_ankle_roll_joint", "right_ankle_roll_joint")
+    bottoms = []
+    for name in foot_joints:
+        joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if joint_id < 0:
+            raise RuntimeError(f"G1 foot joint is missing: {name}")
+        body_id = int(model.jnt_bodyid[joint_id])
+        spheres = [geom_id for geom_id in range(model.ngeom)
+                   if int(model.geom_bodyid[geom_id]) == body_id
+                   and int(model.geom_type[geom_id]) == int(mujoco.mjtGeom.mjGEOM_SPHERE)
+                   and model.geom_contype[geom_id] != 0]
+        if not spheres:
+            raise RuntimeError(f"G1 foot collision spheres are missing below joint: {name}")
+        bottoms.append(min(float(data.geom_xpos[geom_id, 2] - model.geom_size[geom_id, 0])
+                           for geom_id in spheres))
+    correction = ground_z - min(bottoms)
+    root_z = mapping.root_qpos_address + 2
+    data.qpos[root_z] += correction
+    mujoco.mj_forward(model, data)
+    corrected = [bottom + correction for bottom in bottoms]
+    if any(abs(bottom - ground_z) > tolerance for bottom in corrected):
+        raise RuntimeError(
+            f"G1 feet are not level enough to ground together: bottoms={corrected}, ground={ground_z}"
+        )
+    return {"root_z_correction": correction, "ground_z": ground_z,
+            "foot_bottom_z": corrected}
+
+
+class MujocoStandingPlant:
+    """Measured-state and effort-clipped PD plant for one 50 Hz controller.
+
+    Physics is initialized by ``PolicySimulation`` exactly once.  Reference
+    acceptance and session changes never touch qpos, qvel, or MuJoCo time.
+    """
+
+    def __init__(self, simulation, gains: ControllerGains,
+                 clock: SimulatedClock | None = None) -> None:
+        self.simulation = simulation
+        self.gains = gains
+        self.clock = clock or SimulatedClock()
+        self.target = gains.standing_joint_position.copy()
+        self.tick = 0
+        self.physics_steps = 0
+        self.torque_saturations = 0
+        self.minimum_root_height = math.inf
+
+    def snapshot(self) -> RobotSnapshot:
+        import mujoco
+
+        simulation, mapping = self.simulation, self.simulation.mapping
+        velocity = np.zeros(6)
+        mujoco.mj_objectVelocity(simulation.model, simulation.data,
+                                 mujoco.mjtObj.mjOBJ_XBODY,
+                                 mapping.root_body_id, velocity, 1)
+        return RobotSnapshot(
+            joint_position=simulation.data.qpos[mapping.qpos_addresses].copy(),
+            joint_velocity=simulation.data.qvel[mapping.dof_addresses].copy(),
+            measured_torque=np.zeros(ACTION_DIM), temperature=np.zeros(ACTION_DIM),
+            motorstate=np.zeros(ACTION_DIM, dtype=np.int64),
+            root_quaternion_wxyz=simulation.data.xquat[mapping.root_body_id].copy(),
+            angular_velocity_body=velocity[:3].copy(), mode_pr=0, mode_machine=0,
+            tick=self.tick, received_at=self.clock.time, accepted_index=self.tick,
+        )
+
+    def set_target(self, target) -> None:
+        position = np.asarray(target, dtype=np.float64)
+        if position.shape != (ACTION_DIM,) or not np.isfinite(position).all():
+            raise ValueError("Simulation target must contain 29 finite joint positions")
+        self.target = position.copy()
+
+    def step(self) -> None:
+        import mujoco
+
+        simulation, mapping = self.simulation, self.simulation.mapping
+        for _ in range(simulation.substeps):
+            torque = (self.gains.kp * (self.target - simulation.data.qpos[mapping.qpos_addresses])
+                      - self.gains.kd * simulation.data.qvel[mapping.dof_addresses])
+            self.torque_saturations += int(np.count_nonzero(
+                np.abs(torque) > self.gains.torque_limit))
+            simulation.data.qfrc_applied[:] = 0
+            simulation.data.xfrc_applied[:] = 0
+            simulation.data.qfrc_applied[mapping.dof_addresses] = np.clip(
+                torque, -self.gains.torque_limit, self.gains.torque_limit)
+            previous_time = float(simulation.data.time)
+            mujoco.mj_step(simulation.model, simulation.data)
+            self.physics_steps += 1
+            if (simulation.data.time <= previous_time
+                    or simulation.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number):
+                raise RuntimeError("MuJoCo reset or reported unstable standing dynamics")
+        mujoco.mj_forward(simulation.model, simulation.data)
+        if not np.isfinite(simulation.data.qpos).all() or not np.isfinite(simulation.data.qvel).all():
+            raise RuntimeError("MuJoCo reported nonfinite standing dynamics")
+        self.minimum_root_height = min(
+            self.minimum_root_height,
+            float(simulation.data.xpos[mapping.root_body_id, 2]),
+        )
+        self.tick += 1
+        self.clock.advance()
+
 
 @dataclass(frozen=True)
 class RootSupport:
